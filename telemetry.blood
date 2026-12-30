@@ -47,7 +47,7 @@ pub fn tel_endpoint(c: TelConfig) -> str {
 pub fn tel_submit(technique: str, success: bool, provider: str, duration_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let c = tel_load()
     if !c.enabled { return }
-    let ev = TelEvent { technique: technique.clone(), success, provider: provider.clone(), duration_ms, version: "0.1.0".clone(), os_arch: "darwin/arm64".clone() }
+    let ev = TelEvent { technique: technique.clone(), success, provider: provider.clone(), duration_ms, version: "0.1.0", os_arch: "darwin/arm64" }
     let body = std.json.encode(ev)
     let _ = http_post_json("${tel_endpoint(c)}/event", body, 5000)
 }
@@ -127,7 +127,7 @@ pub fn hb_maybe_send() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         machine = hb_rand_hex(16)
         let _ = hb_write("machine_id", machine.clone())
     }
-    let p = HbPayload { project: "nowifi".clone(), event: "heartbeat".clone(), version: "0.1.0".clone(), runtime: "darwin/arm64".clone(), install_id: id, install_date: created, machine_id: machine }
+    let p = HbPayload { project: "nowifi", event: "heartbeat", version: "0.1.0", runtime: "darwin/arm64", install_id: id, install_date: created, machine_id: machine }
     let r = http_post_json(HB_ENDPOINT, std.json.encode(p), 6000)
     if r.ok && r.status >= 200 && r.status < 300 {
         let _ = hb_write("last_sent", day)
@@ -140,12 +140,12 @@ test "telemetry defaults to disabled and default endpoint" {
     let c = TelConfig {}
     assert !c.enabled
     assert tel_endpoint(c) == TEL_DEFAULT_ENDPOINT
-    let c2 = TelConfig { enabled: true, endpoint: "https://example.test".clone() }
+    let c2 = TelConfig { enabled: true, endpoint: "https://example.test" }
     assert tel_endpoint(c2) == "https://example.test"
 }
 
 test "telemetry JSON round trips" {
-    let c = TelConfig { enabled: true, endpoint: "".clone() }
+    let c = TelConfig { enabled: true, endpoint: "" }
     let back = std.json.decode<TelConfig>(std.json.encode(c)) ?? TelConfig {}
     assert back.enabled
     assert back.endpoint == ""
@@ -165,7 +165,7 @@ test "heartbeat opt-in is gated by env" {
 }
 
 test "telemetry event encodes expected keys" {
-    let ev = TelEvent { technique: "ipv6_bypass".clone(), success: true, provider: "aruba".clone(), duration_ms: 12, version: "0.1.0".clone(), os_arch: "darwin/arm64".clone() }
+    let ev = TelEvent { technique: "ipv6_bypass", success: true, provider: "aruba", duration_ms: 12, version: "0.1.0", os_arch: "darwin/arm64" }
     let js = std.json.encode(ev)
     assert js.contains("\"technique\":\"ipv6_bypass\"")
     assert js.contains("\"success\":true")

@@ -80,18 +80,21 @@ pub fn cli_parse(args: Vec<str>, short_values: str) -> Parsed {
     p
 }
 
-/// Read one line from stdin (up to newline or EOF); "" on EOF.
+/// Read one line from stdin (up to newline or EOF); "" on EOF. Reads one
+/// byte at a time so consecutive prompts do not swallow each other's input.
 pub fn io_read_line() -> str needs { std.sys.Stdio } {
-    let buf = std.bytes.Bytes.new()
+    let raw = ""
     loop {
-        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0 }
+        let b = std.bytes.Bytes.with_capacity(1)
+        let n = try { std.sys.Stdio.read_in_max(mut b, 1)? } catch { _ => 0 }
         if n == 0 { break }
-        let s = std.text.from_utf8_lossy(buf.view_of())
+        let s = std.text.from_utf8_lossy(b.view_of())
         if s.contains("\n") { break }
+        if s.contains("\r") { continue }
+        raw.push(s)
     }
-    let s = std.text.from_utf8_lossy(buf.view_of())
     let out = ""
-    out.push(s.trim())
+    out.push(raw.trim())
     out
 }
 

@@ -7,7 +7,7 @@ pub const VERSION: str = "0.1.0"
 pub const REPO: str = "poasterbot/nowifi-blood"
 
 pub fn version_line() -> str {
-    "nowifi v${VERSION} (blood)"
+    "nowifi v${VERSION} (blood) — Based on nowifi by Mikko Parkkola (https://github.com/MikkoParkkola/nowifi)"
 }
 
 // ---------------------------------------------------------------------------
@@ -154,19 +154,19 @@ pub struct ToolInfo {
 
 pub fn tool_list() -> Vec<ToolInfo> {
     [
-        ToolInfo { name: "chisel".clone(), purpose: "needed for the HTTPS/WebSocket tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
-        ToolInfo { name: "cloudflared".clone(), purpose: "needed for the DoH tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
-        ToolInfo { name: "hysteria".clone(), purpose: "needed for the QUIC tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
-        ToolInfo { name: "aircrack-ng".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install aircrack-ng".clone(), downloadable: false },
-        ToolInfo { name: "bully".clone(), purpose: "needed for specific techniques".clone(), install: "apt install bully  OR  build from https://github.com/kimocoder/bully".clone(), downloadable: false },
-        ToolInfo { name: "dnscrypt-proxy".clone(), purpose: "needed for the DoH check".clone(), install: "brew install dnscrypt-proxy".clone(), downloadable: false },
-        ToolInfo { name: "hans".clone(), purpose: "needed for the ICMP tunnel".clone(), install: "brew install hans  OR  build from https://github.com/friedrich/hans".clone(), downloadable: false },
-        ToolInfo { name: "hashcat".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hashcat".clone(), downloadable: false },
-        ToolInfo { name: "hcxdumptool".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hcxdumptool".clone(), downloadable: false },
-        ToolInfo { name: "hcxpcapngtool".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hcxtools".clone(), downloadable: false },
-        ToolInfo { name: "iodine".clone(), purpose: "needed for the DNS tunnel".clone(), install: "brew install iodine".clone(), downloadable: false },
-        ToolInfo { name: "ntpescape".clone(), purpose: "needed for the NTP tunnel".clone(), install: "build from https://github.com/evallen/ntpescape".clone(), downloadable: false },
-        ToolInfo { name: "reaver".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install reaver".clone(), downloadable: false },
+        ToolInfo { name: "chisel", purpose: "needed for the HTTPS/WebSocket tunnel", install: "nowifi tools -d", downloadable: true },
+        ToolInfo { name: "cloudflared", purpose: "needed for the DoH tunnel", install: "nowifi tools -d", downloadable: true },
+        ToolInfo { name: "hysteria", purpose: "needed for the QUIC tunnel", install: "nowifi tools -d", downloadable: true },
+        ToolInfo { name: "aircrack-ng", purpose: "needed for nowifi crack", install: "brew install aircrack-ng", downloadable: false },
+        ToolInfo { name: "bully", purpose: "needed for specific techniques", install: "apt install bully  OR  build from https://github.com/kimocoder/bully", downloadable: false },
+        ToolInfo { name: "dnscrypt-proxy", purpose: "needed for the DoH check", install: "brew install dnscrypt-proxy", downloadable: false },
+        ToolInfo { name: "hans", purpose: "needed for the ICMP tunnel", install: "brew install hans  OR  build from https://github.com/friedrich/hans", downloadable: false },
+        ToolInfo { name: "hashcat", purpose: "needed for nowifi crack", install: "brew install hashcat", downloadable: false },
+        ToolInfo { name: "hcxdumptool", purpose: "needed for nowifi crack", install: "brew install hcxdumptool", downloadable: false },
+        ToolInfo { name: "hcxpcapngtool", purpose: "needed for nowifi crack", install: "brew install hcxtools", downloadable: false },
+        ToolInfo { name: "iodine", purpose: "needed for the DNS tunnel", install: "brew install iodine", downloadable: false },
+        ToolInfo { name: "ntpescape", purpose: "needed for the NTP tunnel", install: "build from https://github.com/evallen/ntpescape", downloadable: false },
+        ToolInfo { name: "reaver", purpose: "needed for nowifi crack", install: "brew install reaver", downloadable: false },
     ]
 }
 
@@ -273,18 +273,18 @@ pub struct DocReport {
 
 pub fn doctor_report(iface: str) -> DocReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns, http.Client } {
     let checks: Vec<DocCheck> = []
-    checks.push(DocCheck { name: "Operating system".clone(), ok: true, required: true, detail: "darwin/arm64".clone() })
+    checks.push(DocCheck { name: "Operating system", ok: true, required: true, detail: "darwin/arm64" })
     let iface_ok = wifi_valid_iface(iface.clone())
-    checks.push(DocCheck { name: "Network interface".clone(), ok: iface_ok, required: true, detail: if iface_ok { iface.clone() } else { "invalid interface '${iface}'" } })
+    checks.push(DocCheck { name: "Network interface", ok: iface_ok, required: true, detail: if iface_ok { iface.clone() } else { "invalid interface '${iface}'" } })
     let cfgp = cfg_path()
     let cfg_ok = try { std.sys.Fs.exists(cfgp.clone())? } catch { _ => false }
-    checks.push(DocCheck { name: "Configuration".clone(), ok: true, required: true, detail: if cfg_ok { cfgp.clone() } else { "${cfgp} (defaults; created on first save)" } })
+    checks.push(DocCheck { name: "Configuration", ok: true, required: true, detail: if cfg_ok { cfgp.clone() } else { "${cfgp} (defaults; created on first save)" } })
     let pending = guard_pending()
-    checks.push(DocCheck { name: "Leftover changes".clone(), ok: !pending, required: true, detail: if pending { "pending journal: run `nowifi reset`" } else { "none" } })
+    checks.push(DocCheck { name: "Leftover changes", ok: !pending, required: true, detail: if pending { "pending journal: run `nowifi reset`" } else { "none" } })
     let w = wifi_info(iface.clone())
-    checks.push(DocCheck { name: "Wi-Fi connection".clone(), ok: w.valid, required: false, detail: wifi_describe(w.clone(), iface.clone()) })
+    checks.push(DocCheck { name: "Wi-Fi connection", ok: w.valid, required: false, detail: wifi_describe(w.clone(), iface.clone()) })
     let root = wifi_is_root()
-    checks.push(DocCheck { name: "Administrator rights".clone(), ok: root, required: false, detail: if root { "running as root".clone() } else { "needed only for `sudo nowifi`, watch, reset, and crack".clone() } })
+    checks.push(DocCheck { name: "Administrator rights", ok: root, required: false, detail: if root { "running as root" } else { "needed only for `sudo nowifi`, watch, reset, and crack" } })
     for t in [("chisel", "HTTPS/WebSocket tunnel"), ("hysteria", "QUIC tunnel"), ("cloudflared", "DoH tunnel")] {
         let p = tool_which(t.0.clone())
         if !p.is_empty() {
@@ -294,9 +294,9 @@ pub fn doctor_report(iface: str) -> DocReport needs { std.sys.Env, std.sys.Fs, s
         }
     }
     let dns = net_resolve_v4("cloudflare.com")
-    checks.push(DocCheck { name: "DNS resolution".clone(), ok: !dns.is_empty(), required: false, detail: if dns.is_empty() { "could not resolve cloudflare.com".clone() } else { "cloudflare.com".clone() } })
+    checks.push(DocCheck { name: "DNS resolution", ok: !dns.is_empty(), required: false, detail: if dns.is_empty() { "could not resolve cloudflare.com" } else { "cloudflare.com" } })
     let online = probe_has_internet()
-    checks.push(DocCheck { name: "Internet reachable".clone(), ok: online, required: false, detail: if online { "quorum 2/3 probes passed".clone() } else { "no internet right now".clone() } })
+    checks.push(DocCheck { name: "Internet reachable", ok: online, required: false, detail: if online { "quorum 2/3 probes passed" } else { "no internet right now" } })
     let ok = true
     for c in checks {
         if c.required && !c.ok { ok = false }
@@ -359,55 +359,55 @@ pub struct PreflightReport {
 pub fn preflight_report(iface: str, cfg: Config) -> PreflightReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let caps: Vec<Capability> = []
     let root = wifi_is_root()
-    caps.push(Capability { id: "platform".clone(), name: "Operating system".clone(), status: "ready".clone(), summary: "darwin supports nowifi's local network operations.".clone(), action: "".clone() })
+    caps.push(Capability { id: "platform", name: "Operating system", status: "ready", summary: "darwin supports nowifi's local network operations.", action: "" })
     if root {
-        caps.push(Capability { id: "privileges".clone(), name: "Network privileges".clone(), status: "ready".clone(), summary: "Running with administrator privileges.".clone(), action: "".clone() })
+        caps.push(Capability { id: "privileges", name: "Network privileges", status: "ready", summary: "Running with administrator privileges.", action: "" })
     } else {
-        caps.push(Capability { id: "privileges".clone(), name: "Network privileges".clone(), status: "setup_required".clone(), summary: "Network changes and monitor mode require administrator privileges.".clone(), action: "Run `sudo nowifi` for network-changing operations.".clone() })
+        caps.push(Capability { id: "privileges", name: "Network privileges", status: "setup_required", summary: "Network changes and monitor mode require administrator privileges.", action: "Run `sudo nowifi` for network-changing operations." })
     }
     for c in tool_checks() {
         let id = "tool_${c.name}"
         if c.installed {
-            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "ready".clone(), summary: "Installed (${c.path}); no runtime download is needed.".clone(), action: "".clone() })
+            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "ready", summary: "Installed (${c.path}); no runtime download is needed.".clone(), action: "" })
         } else {
-            let act = if c.downloadable { "Run nowifi tools install --all while online, or use the built-in techniques that need no external tool.".clone() } else { "System package alternative: ${c.install_hint}".clone() }
-            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "setup_required".clone(), summary: "Not installed; its optional methods are unavailable offline.".clone(), action: act })
+            let act = if c.downloadable { "Run nowifi tools install --all while online, or use the built-in techniques that need no external tool." } else { "System package alternative: ${c.install_hint}".clone() }
+            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "setup_required", summary: "Not installed; its optional methods are unavailable offline.", action: act })
         }
     }
     // Monitor mode is reported from the Wi-Fi interface capability list.
     let w = wifi_info(iface.clone())
     let mon = if w.valid { "ready" } else { "unknown" }
-    caps.push(Capability { id: "monitor_mode".clone(), name: "Monitor mode".clone(), status: mon.clone(), summary: if mon == "ready" { "The selected interface reports local monitor-mode support.".clone() } else { "No Wi-Fi interface details available.".clone() }, action: "".clone() })
+    caps.push(Capability { id: "monitor_mode", name: "Monitor mode", status: mon.clone(), summary: if mon == "ready" { "The selected interface reports local monitor-mode support." } else { "No Wi-Fi interface details available." }, action: "" })
     let sec = wifi_secondary_ifaces(iface.clone())
     if sec.len() > 0 {
-        caps.push(Capability { id: "alt_iface".clone(), name: "Alternate network interface".clone(), status: "ready".clone(), summary: "A secondary active local interface is available: ${sec[0]}.".clone(), action: "".clone() })
+        caps.push(Capability { id: "alt_iface", name: "Alternate network interface", status: "ready", summary: "A secondary active local interface is available: ${sec[0]}.".clone(), action: "" })
     } else {
-        caps.push(Capability { id: "alt_iface".clone(), name: "Alternate network interface".clone(), status: "setup_required".clone(), summary: "No secondary active interface with IPv4.".clone(), action: "Connect cellular, USB Ethernet, or tethering for the alternate-interface technique.".clone() })
+        caps.push(Capability { id: "alt_iface", name: "Alternate network interface", status: "setup_required", summary: "No secondary active interface with IPv4.", action: "Connect cellular, USB Ethernet, or tethering for the alternate-interface technique." })
     }
     if !cfg.ssh_server.is_empty() {
-        caps.push(Capability { id: "ssh".clone(), name: "SSH endpoint".clone(), status: "ready".clone(), summary: "Saved SSH endpoint: ${cfg.ssh_server}".clone(), action: "".clone() })
+        caps.push(Capability { id: "ssh", name: "SSH endpoint", status: "ready", summary: "Saved SSH endpoint: ${cfg.ssh_server}".clone(), action: "" })
     } else {
-        caps.push(Capability { id: "ssh".clone(), name: "SSH endpoint".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Configure with `nowifi config set ssh_server ssh://user@host`.".clone() })
+        caps.push(Capability { id: "ssh", name: "SSH endpoint", status: "setup_required", summary: "No saved endpoint is configured for this optional method family.", action: "Configure with `nowifi config set ssh_server ssh://user@host`." })
     }
     if !cfg.upstream_proxy.is_empty() || !cfg.h2_proxy.is_empty() {
-        caps.push(Capability { id: "proxy".clone(), name: "Proxy endpoint".clone(), status: "ready".clone(), summary: "Saved proxy endpoint.".clone(), action: "".clone() })
+        caps.push(Capability { id: "proxy", name: "Proxy endpoint", status: "ready", summary: "Saved proxy endpoint.", action: "" })
     } else {
-        caps.push(Capability { id: "proxy".clone(), name: "Proxy endpoint".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Run `nowifi server listen` on a host you control, then set --upstream-proxy.".clone() })
+        caps.push(Capability { id: "proxy", name: "Proxy endpoint", status: "setup_required", summary: "No saved endpoint is configured for this optional method family.", action: "Run `nowifi server listen` on a host you control, then set --upstream-proxy." })
     }
     let have_tunnel = false
     for v in [cfg.tunnel_server.clone(), cfg.http3_server.clone(), cfg.h2_proxy.clone(), cfg.sse_server.clone(), cfg.grpc_server.clone(), cfg.masque_server.clone(), cfg.wt_server.clone(), cfg.connectip_server.clone(), cfg.quic_server.clone(), cfg.dns_domain.clone(), cfg.icmp_server.clone(), cfg.ntp_server.clone(), cfg.vpn_server.clone(), cfg.ws_server.clone(), cfg.ech_server.clone()] {
         if !v.is_empty() { have_tunnel = true }
     }
     if have_tunnel {
-        caps.push(Capability { id: "tunnels".clone(), name: "Tunnel endpoints".clone(), status: "ready".clone(), summary: "At least one tunnel endpoint is saved.".clone(), action: "".clone() })
+        caps.push(Capability { id: "tunnels", name: "Tunnel endpoints", status: "ready", summary: "At least one tunnel endpoint is saved.", action: "" })
     } else {
-        caps.push(Capability { id: "tunnels".clone(), name: "Tunnel endpoints".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Configure tunnel servers before going offline to enable tunnel-based methods.".clone() })
+        caps.push(Capability { id: "tunnels", name: "Tunnel endpoints", status: "setup_required", summary: "No saved endpoint is configured for this optional method family.", action: "Configure tunnel servers before going offline to enable tunnel-based methods." })
     }
     let ready = true
     for c in caps {
         if c.status == "setup_required" { ready = false }
     }
-    PreflightReport { platform: "darwin".clone(), privileged: root, ready, capabilities: caps }
+    PreflightReport { platform: "darwin", privileged: root, ready, capabilities: caps }
 }
 
 pub fn cmd_preflight(p: Parsed, cfg: Config, iface: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -504,7 +504,7 @@ pub fn cmd_server(p: Parsed, cfg: Config, iface: str) -> u8 needs { std.sys.Stdi
     }
     if sub == "listen" {
         let addr = cli_str(p.clone(), "addr")
-        let use_addr = if addr.is_empty() { "0.0.0.0:8080".clone() } else { addr.clone() }
+        let use_addr = if addr.is_empty() { "0.0.0.0:8080" } else { addr.clone() }
         let token = cli_str(p.clone(), "token")
         let use_token = if token.is_empty() { cfg.tunnel_token.clone() } else { token.clone() }
         if !cli_str(p.clone(), "write-cert").is_empty() || !cli_str(p.clone(), "write-key").is_empty() {
@@ -516,13 +516,13 @@ pub fn cmd_server(p: Parsed, cfg: Config, iface: str) -> u8 needs { std.sys.Stdi
     }
     if sub == "create" {
         let provider = cli_alias(p.clone(), "provider", "p")
-        let prov = if provider.is_empty() { "cloudflare".clone() } else { provider.clone() }
+        let prov = if provider.is_empty() { "cloudflare" } else { provider.clone() }
         let token = cli_str(p.clone(), "token")
         let ttl = cli_str(p.clone(), "ttl")
         let _ = (token, ttl)
         let id = "srv-${u_fingerprint(u_now_rfc3339())[..8]}"
         let kind = prov.clone()
-        let endpoint = if prov == "cloudflare-quick" { "quick-tunnel (needs cloudflared)".clone() } else if prov == "cloudflare" { "workers.dev".clone() } else { "${prov}: use --upstream-proxy".clone() }
+        let endpoint = if prov == "cloudflare-quick" { "quick-tunnel (needs cloudflared)" } else if prov == "cloudflare" { "workers.dev" } else { "${prov}: use --upstream-proxy".clone() }
         let list = srv_load()
         list.push(SavedServer { id: id.clone(), kind: kind.clone(), endpoint: endpoint.clone(), created: u_now_rfc3339() })
         let _ = srv_save(list)
@@ -852,7 +852,7 @@ pub fn cmd_update(p: Parsed) -> u8 needs { std.sys.Stdio, http.Client, std.sys.C
         outln("Could not check for updates (${r.err}). This is the latest Blood build you installed.")
         return 0
     }
-    let tag = std.json.decode<UpdateInfo>(r.body) ?? UpdateInfo { tag_name: "".clone(), html_url: "".clone() }
+    let tag = std.json.decode<UpdateInfo>(r.body) ?? UpdateInfo { tag_name: "", html_url: "" }
     if tag.tag_name.is_empty() || tag.tag_name == "v${VERSION}" {
         outln("You are up to date (${if tag.tag_name.is_empty() { "v${VERSION}" } else { tag.tag_name }}).")
         return 0
@@ -947,12 +947,12 @@ pub fn cmd_report(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.F
             continue
         }
         if cli_alias_bool(p.clone(), "yes", "y") {
-            let gh = tool_which("gh".clone())
+            let gh = tool_which("gh")
             if gh.is_empty() {
                 outln("Report ${id}: gh CLI not installed; kept locally. Preview with `nowifi report preview ${id}`.")
                 continue
             }
-            let res = run_cmd("gh", ["issue".clone(), "create".clone(), "--repo".clone(), "poasterbot/nowifi".clone(), "--title".clone(), "[forensics] unsolved network ${id}".clone(), "--body".clone(), text.clone()])
+            let res = run_cmd("gh", ["issue", "create", "--repo", "poasterbot/nowifi", "--title", "[forensics] unsolved network ${id}".clone(), "--body", text.clone()])
             if res.ok {
                 outln("Submitted report ${id}: ${res.stdout.trim()}")
                 let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false }

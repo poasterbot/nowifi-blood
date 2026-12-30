@@ -102,9 +102,9 @@ pub fn guard_set_http_proxy(mut j: Journal, iface: str, host: str, port: u64, us
 /// Add a static route via the gateway, recording it for restore.
 pub fn guard_add_route(mut j: Journal, cidr: str, gateway: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let out = if wifi_is_root() {
-        run_cmd("route", ["-n".clone(), "add".clone(), "-net".clone(), cidr.clone(), gateway.clone()])
+        run_cmd("route", ["-n", "add", "-net", cidr.clone(), gateway.clone()])
     } else {
-        run_cmd("sudo", ["-n".clone(), "route".clone(), "-n".clone(), "add".clone(), "-net".clone(), cidr.clone(), gateway.clone()])
+        run_cmd("sudo", ["-n", "route", "-n", "add", "-net", cidr.clone(), gateway.clone()])
     }
     if !out.ok { return false }
     j.routes.push("${cidr} ${gateway}")
@@ -175,4 +175,38 @@ test "empty journal decodes with defaults" {
     assert back.interface == ""
     assert back.routes.len() == 0
     assert !back.proxy
+}
+
+test "live: journaled MAC and proxy changes are restored (root only)" {
+  provide { std.sys.Host } {
+    if wifi_is_root() {
+        let iface = "en1".clone()
+        let before = wifi_current_mac(iface.clone())
+        let j = guard_begin(iface.clone())
+        // MAC: may be refused by macOS while the Wi-Fi interface is associated;
+        // when it succeeds, the journal must put the original MAC back.
+        let fresh = "0a:1b:2c:3d:4e:5f".clone()
+        if guard_set_mac(mut j, iface.clone(), fresh.clone()) {
+            std.time.sleep(std.time.millis(300))
+            let now = wifi_current_mac(iface.clone())
+            assert guard_restore_file()
+            std.time.sleep(std.time.millis(500))
+            if now == fresh {
+                assert wifi_current_mac(iface.clone()) == before
+            }
+        } else {
+            assert guard_restore_file()
+        }
+        assert !guard_pending()
+        // HTTP proxy: set, verify through networksetup, restore, verify cleared.
+        let j2 = guard_begin(iface.clone())
+        assert guard_set_http_proxy(mut j2, iface.clone(), "127.0.0.1".clone(), 18080, "".clone(), "".clone())
+        let on = run_cmd("networksetup", ["-getwebproxy".clone(), "Wi-Fi".clone()])
+        assert on.stdout.contains("Enabled: Yes")
+        assert guard_restore_file()
+        let off = run_cmd("networksetup", ["-getwebproxy".clone(), "Wi-Fi".clone()])
+        assert off.stdout.contains("Enabled: No")
+        assert !guard_pending()
+    }
+  }
 }

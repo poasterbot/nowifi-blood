@@ -70,6 +70,9 @@ pub fn ui_status(iface: str) -> UiStatus needs { http.Client, std.sys.Clock, std
 
 /// Run one non-interactive bypass session for the dashboard.
 pub fn ui_connect(iface: str) -> UiConnect needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if probe_has_internet() {
+        return UiConnect { ok: true, bypass: "already_online".clone(), results: [], session: .None }
+    }
     let started = std.sys.Clock.now()
     let c = cfg_load()
     let p = det_detect(iface)

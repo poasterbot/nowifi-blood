@@ -162,7 +162,7 @@ fn bypass_mac_clone(iface: str, gateway: str, idle_only: bool, mut journal: Jour
     }
     let orig = wifi_current_mac(iface)
     if !guard_set_mac(mut journal, iface, chosen) {
-        return bypass_result(id, false, false, "Need sudo for MAC change", "")
+        return bypass_result(id, false, false, "MAC change failed (needs sudo, or the interface is associated; disassociate Wi-Fi and retry)", "")
     }
     std.time.sleep(std.time.millis(1000))
     let _ = wifi_renew_dhcp(iface)
@@ -182,7 +182,7 @@ fn bypass_mac_rotate(iface: str, mut journal: Journal) -> BypassResult needs { s
     let orig = wifi_current_mac(iface)
     let fresh = wifi_random_mac()
     if !guard_set_mac(mut journal, iface, fresh) {
-        return bypass_result("mac_rotate", false, false, "Need sudo for MAC change", "")
+        return bypass_result("mac_rotate", false, false, "MAC change failed (needs sudo, or the interface is associated; disassociate Wi-Fi and retry)", "")
     }
     std.time.sleep(std.time.millis(1000))
     let _ = wifi_renew_dhcp(iface)
@@ -448,7 +448,15 @@ pub fn bypass_run_all(probes: ProbeResults, mut cfg: BypassConfig, mut journal: 
         // Skip techniques that cannot possibly help, with a reason.
         let r = match id {
             "ipv6_bypass" => bypass_ipv6(probes.clone()),
-            "chisel_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--tunnel-server", "Chisel HTTPS/WebSocket", cfg.tunnel_server.clone()),
+            "chisel_tunnel" => {
+                if cfg.tunnel_server.is_empty() {
+                    bypass_no_server_cfg(id, cfg.clone(), "--tunnel-server", "Chisel HTTPS/WebSocket", cfg.tunnel_server.clone())
+                } else if cfg.tunnel_server.starts_with("http://") {
+                    bypass_connect_proxy("chisel_tunnel", cfg.tunnel_server.clone(), cfg.clone(), mut journal)
+                } else {
+                    bypass_result(id, false, false, "Tunnel server ${cfg.tunnel_server} configured; the built-in client speaks HTTP CONNECT (use --tunnel-server http://host:port, or install chisel)", "")
+                }
+            },
             "cna_useragent_spoof" => {
                 if bypass_approve(cfg.clone(), t.name.clone(), "Send CNA/Wispr User-Agent probes") { bypass_cna() } else { bypass_result(id, false, false, "Skipped by user", "") }
             },
@@ -523,7 +531,7 @@ test "proxy URLs parse into host, port and credentials" {
 }
 
 test "results take their display name from the registry" {
-    let r = bypass_result("cna_useragent_spoof", true, false, "ok".clone(), "".clone())
+    let r = bypass_result("cna_useragent_spoof", true, false, "ok", "")
     assert r.name == "CNA UA spoof"
     assert r.success
     let s = bypass_need_server("dns_tunnel", "iodine DNS", "--dns-domain")
@@ -536,13 +544,13 @@ test "ipv6 and doh findings come straight from probes" {
     let p = probe_empty()
     let a = bypass_ipv6(p.clone())
     assert !a.success
-    p.ipv6 = SignalResult { open: true, details: "IPv6 unfiltered!".clone() }
+    p.ipv6 = SignalResult { open: true, details: "IPv6 unfiltered!" }
     let b = bypass_ipv6(p.clone())
     assert b.success && b.finding
     assert b.details == "IPv6 unfiltered!"
     let d = bypass_doh(p.clone())
     assert !d.success
-    p.doh = PortResult { port: 443, protocol: "doh".clone(), open: true, service: "DNS-over-HTTPS".clone(), details: "DoH reachable via Cloudflare DoH".clone() }
+    p.doh = PortResult { port: 443, protocol: "doh", open: true, service: "DNS-over-HTTPS", details: "DoH reachable via Cloudflare DoH" }
     let e = bypass_doh(p.clone())
     assert e.success && e.finding
     assert e.details.contains("Cloudflare")
@@ -552,7 +560,7 @@ test "whitelist findings list open domains" {
     let p = probe_empty()
     let a = bypass_whitelist(p.clone())
     assert !a.success
-    p.whitelists = [WhitelistResult { domain: "stripe.com".clone(), open: true, status_code: 200, redirected: false, details: "".clone() }, WhitelistResult { domain: "js.stripe.com".clone(), open: false, status_code: 403, redirected: false, details: "".clone() }]
+    p.whitelists = [WhitelistResult { domain: "stripe.com", open: true, status_code: 200, redirected: false, details: "" }, WhitelistResult { domain: "js.stripe.com", open: false, status_code: 403, redirected: false, details: "" }]
     let b = bypass_whitelist(p)
     assert b.success && b.finding
     assert b.details.contains("stripe.com")
@@ -560,10 +568,10 @@ test "whitelist findings list open domains" {
 }
 
 test "secondary interface finding" {
-    let c = bypass_cfg("en1".clone())
+    let c = bypass_cfg("en1")
     let a = bypass_secondary_iface(c.clone())
     assert !a.success
-    c.secondary_ifaces = ["en5".clone()]
+    c.secondary_ifaces = ["en5"]
     let b = bypass_secondary_iface(c)
     assert b.success && b.finding
     assert b.details.contains("en5")

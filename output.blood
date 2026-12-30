@@ -75,7 +75,7 @@ test "pad helpers" {
 
 test "table renders with borders" {
     provide { std.sys.Stdio.Capture } {
-        out_table(["A".clone(), "B".clone()], [[ "x".clone(), "yy".clone() ]])
+        out_table(["A", "B"], [[ "x", "yy" ]])
         let s = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert s.contains("| A | B  |")
         assert s.contains("| x | yy |")
@@ -84,7 +84,7 @@ test "table renders with borders" {
 
 test "box renders title and lines" {
     provide { std.sys.Stdio.Capture } {
-        out_box("Title".clone(), ["one".clone()])
+        out_box("Title", ["one"])
         let s = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert s.contains("| Title")
         assert s.contains("| one")

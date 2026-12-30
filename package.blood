@@ -2,6 +2,7 @@ Package {
     name: "nowifi"
     version: "0.1.0"
     entry: "nowifi.main"
+    toolchain: "0.0.28"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }

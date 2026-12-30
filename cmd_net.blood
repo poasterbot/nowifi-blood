@@ -109,13 +109,13 @@ fn cmd_diag_text(iface: str, w: WifiInfo, pi: PortalInfo, online: bool, pr: Prob
     t.push("${border}\n\n")
     t.push("Leak Enumeration\n")
     let rows: Vec<Vec<str>> = []
-    rows.push(["DNS (UDP/53)".clone(), st_str(pr.dns.open).clone(), pr.dns.details.clone()].to_vec())
-    rows.push(["ICMP (ping)".clone(), st_str(pr.icmp.open).clone(), pr.icmp.details.clone()].to_vec())
-    rows.push(["IPv6".clone(), st_str(pr.ipv6.open).clone(), pr.ipv6.details.clone()].to_vec())
-    rows.push(["HTTPS (Cloudflare)".clone(), st_str(pr.cloudflare.open).clone(), pr.cloudflare.details.clone()].to_vec())
-    rows.push(["QUIC (UDP/443)".clone(), st_str(pr.quic.open).clone(), pr.quic.details.clone()].to_vec())
-    rows.push(["NTP (UDP/123)".clone(), st_str(pr.ntp.open).clone(), pr.ntp.details.clone()].to_vec())
-    rows.push(["DoH (HTTPS)".clone(), st_str(pr.doh.open).clone(), pr.doh.details.clone()].to_vec())
+    rows.push(["DNS (UDP/53)", st_str(pr.dns.open).clone(), pr.dns.details.clone()].to_vec())
+    rows.push(["ICMP (ping)", st_str(pr.icmp.open).clone(), pr.icmp.details.clone()].to_vec())
+    rows.push(["IPv6", st_str(pr.ipv6.open).clone(), pr.ipv6.details.clone()].to_vec())
+    rows.push(["HTTPS (Cloudflare)", st_str(pr.cloudflare.open).clone(), pr.cloudflare.details.clone()].to_vec())
+    rows.push(["QUIC (UDP/443)", st_str(pr.quic.open).clone(), pr.quic.details.clone()].to_vec())
+    rows.push(["NTP (UDP/123)", st_str(pr.ntp.open).clone(), pr.ntp.details.clone()].to_vec())
+    rows.push(["DoH (HTTPS)", st_str(pr.doh.open).clone(), pr.doh.details.clone()].to_vec())
     for wl in pr.whitelists {
         rows.push(["  ${wl.domain}".clone(), st_str(wl.open).clone(), wl.details.clone()].to_vec())
     }
@@ -128,7 +128,7 @@ fn cmd_diag_text(iface: str, w: WifiInfo, pi: PortalInfo, online: bool, pr: Prob
         if !opl.is_empty() { opl.push(", ") }
         opl.push(x)
     }
-    rows.push(["Open Ports".clone(), "${openp.len()}".clone(), if opl.is_empty() { "none".clone() } else { opl }.clone()].to_vec())
+    rows.push(["Open Ports", "${openp.len()}".clone(), if opl.is_empty() { "none" } else { opl }.clone()].to_vec())
     // simple table with truncated details column
     let widths = [26u64, 8u64, 100u64]
     let sep = "+"
@@ -238,7 +238,7 @@ pub fn cmd_scan(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Process } {
     for n in nets {
         rows.push(["${n.signal} dBm".clone(), "${n.channel}".clone(), n.security.clone(), n.ssid.clone(), if n.portal_likely { "likely" } else { "" }.clone()].to_vec())
     }
-    out_table(["Signal".clone(), "Channel".clone(), "Security".clone(), "SSID".clone(), "Portal".clone()].to_vec(), rows)
+    out_table(["Signal", "Channel", "Security", "SSID", "Portal"].to_vec(), rows)
     0
 }
 
@@ -295,9 +295,9 @@ pub fn cmd_forensics(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.C
     let iface = cmd_iface(p.clone(), cfg)
     let json = cli_bool(p.clone(), "json")
     let fmt = cli_alias(p.clone(), "format", "f")
-    let use_fmt = if fmt.is_empty() { "both".clone() } else { fmt.clone() }
+    let use_fmt = if fmt.is_empty() { "both" } else { fmt.clone() }
     let dir = cli_alias(p.clone(), "output", "o")
-    let out_dir = if dir.is_empty() { ".".clone() } else { dir.clone() }
+    let out_dir = if dir.is_empty() { "." } else { dir.clone() }
     let rep = fx_collect(iface)
     let js = std.json.format_pretty(std.json.encode(rep.clone())) ?? std.json.encode(rep.clone())
     let txt = fx_text(rep.clone())
@@ -388,7 +388,7 @@ fn crack_find_capture(target: str) -> Option<Capture> needs { std.sys.Env, std.s
 pub fn cmd_crack(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Dns, http.Client } {
     let iface = cmd_iface(p.clone(), cfg.clone())
     if cli_bool(p.clone(), "scan-only") {
-        return cmd_scan(cli_parse(["scan", "--json"], "".clone()), )
+        return cmd_scan(cli_parse(["scan".clone()], "".clone()))
     }
     let target = cli_alias(p.clone(), "target", "t")
     let cap_opt = crack_find_capture(target.clone())
@@ -518,7 +518,7 @@ pub fn cmd_audit(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Clien
     let iface = cmd_iface(p.clone(), cfg.clone())
     let quiet = cli_bool(p.clone(), "quiet")
     let fast = cli_bool(p.clone(), "fast") || !cfg.stealth
-    let auto = !cli_bool(p.clone(), "auto=false")
+    let auto = !(cli_has(p.clone(), "auto") && !u_bool(cli_str(p.clone(), "auto")))
     let started = std.sys.Clock.now()
     if !quiet {
         outln("")

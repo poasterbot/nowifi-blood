@@ -178,10 +178,10 @@ test "pmkid attack finds the passphrase in the candidate list" {
     let aa: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]
     let spa: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
     let target = crack_pmkid("changeme", "CafeWiFi", aa, spa)
-    let cap = Capture { ssid: "CafeWiFi".clone(), bssid: "aa:bb:cc:dd:ee:01".clone(), client: "11:22:33:44:55:66".clone(), pmkid: target.clone(), eapol: "".clone(), source: "".clone() }
-    let words = ["wrongpass".clone(), "changeme".clone(), "another1".clone()].to_vec()
+    let cap = Capture { ssid: "CafeWiFi", bssid: "aa:bb:cc:dd:ee:01", client: "11:22:33:44:55:66", pmkid: target.clone(), eapol: "", source: "" }
+    let words = ["wrongpass", "changeme", "another1"].to_vec()
     let found = crack_pmkid_attack(cap, words)
-    assert found == .Some("changeme".clone())
+    assert found == .Some("changeme")
 }
 
 test "common words include plenty of WPA-valid passphrases" {

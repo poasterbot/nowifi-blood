@@ -66,9 +66,9 @@ pub fn sess_new(id: str, ssid: str, gateway: str, vendor: str, portal_type: str,
 }
 
 test "session JSON round trips" {
-    let s = Session { id: "s1".clone(), timestamp: "2026-01-01T00:00:00Z".clone(), ssid: "Cafe".clone(), gateway: "10.0.0.1".clone(), vendor: "".clone(), portal_type: "http_redirect".clone(), bypass: "cna_useragent_spoof".clone(), success: true, duration_ms: 1234, results: [SessionResult { id: "cna_useragent_spoof".clone(), name: "CNA UA spoof".clone(), success: true, finding: false, details: "ok".clone() }] }
+    let s = Session { id: "s1", timestamp: "2026-01-01T00:00:00Z", ssid: "Cafe", gateway: "10.0.0.1", vendor: "", portal_type: "http_redirect", bypass: "cna_useragent_spoof", success: true, duration_ms: 1234, results: [SessionResult { id: "cna_useragent_spoof", name: "CNA UA spoof", success: true, finding: false, details: "ok" }] }
     let enc = std.json.encode(s)
-    let back = std.json.decode<Session>(enc) ?? Session { id: "".clone(), timestamp: "".clone(), ssid: "".clone(), gateway: "".clone(), vendor: "".clone(), portal_type: "".clone(), bypass: "".clone(), success: false, duration_ms: 0, results: [] }
+    let back = std.json.decode<Session>(enc) ?? Session { id: "", timestamp: "", ssid: "", gateway: "", vendor: "", portal_type: "", bypass: "", success: false, duration_ms: 0, results: [] }
     assert back.id == "s1"
     assert back.success
     assert back.results.len() == 1

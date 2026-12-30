@@ -4,7 +4,8 @@ namespace nowifi
 
 pub fn help_text() -> str {
     let t = ""
-    t.push("nowifi — WiFi security assessment tool for authorized use.\n\n")
+    t.push("nowifi — WiFi security assessment tool for authorized use.\n")
+    t.push("Blood single-binary build. Based on nowifi by Mikko Parkkola (https://github.com/MikkoParkkola/nowifi).\n\n")
     t.push("Start with: nowifi diagnose   (read-only)\n")
     t.push("Then run:   sudo nowifi\n")
     t.push("Optional guided setup: nowifi setup --wizard\n")
@@ -72,7 +73,7 @@ pub fn help_text() -> str {
 /// Parse args of a command that takes a subcommand ("config list"): the first
 /// non-flag token becomes `sub`.
 pub fn sub_parse(args: Vec<str>, short_values: str) -> Parsed {
-    let all: Vec<str> = ["_".clone()]
+    let all: Vec<str> = ["_"]
     for a in args { all.push(a.clone()) }
     cli_parse(all, short_values)
 }
@@ -90,86 +91,86 @@ fn sub_args(args: Vec<str>, from: u64) -> Vec<str> {
 /// Dispatch one parsed command. `cfg` already has server flags applied.
 pub fn dispatch(cmd: str, args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, http.Client } {
     if cmd == "status" {
-        return cmd_status(cli_parse(args, "".clone()), cfg)
+        return cmd_status(cli_parse(args, ""), cfg)
     }
     if cmd == "diagnose" {
-        return cmd_diagnose(cli_parse(args, "fo".clone()), cfg)
+        return cmd_diagnose(cli_parse(args, "fo"), cfg)
     }
     if cmd == "techniques" {
         return cmd_techniques()
     }
     if cmd == "scan" {
-        return cmd_scan(cli_parse(args, "".clone()))
+        return cmd_scan(cli_parse(args, ""))
     }
     if cmd == "score" {
-        return cmd_score(cli_parse(args, "fo".clone()), cfg)
+        return cmd_score(cli_parse(args, "fo"), cfg)
     }
     if cmd == "forensics" {
-        return cmd_forensics(cli_parse(args, "fo".clone()), cfg)
+        return cmd_forensics(cli_parse(args, "fo"), cfg)
     }
     if cmd == "recon" {
-        return cmd_recon(cli_parse(args, "o".clone()), cfg)
+        return cmd_recon(cli_parse(args, "o"), cfg)
     }
     if cmd == "history" {
-        return cmd_history(sub_parse(args, "".clone()))
+        return cmd_history(sub_parse(args, ""))
     }
     if cmd == "config" {
-        return cmd_config(sub_parse(args, "".clone()))
+        return cmd_config(sub_parse(args, ""))
     }
     if cmd == "portal" {
-        let p = sub_parse(args, "i".clone())
+        let p = sub_parse(args, "i")
         let iface = cmd_iface(p.clone(), cfg)
         return cmd_portal(p, iface)
     }
     if cmd == "telemetry" {
-        return cmd_telemetry(sub_parse(args, "".clone()))
+        return cmd_telemetry(sub_parse(args, ""))
     }
     if cmd == "doctor" {
-        let p = cli_parse(args, "i".clone())
+        let p = cli_parse(args, "i")
         let iface = cmd_iface(p.clone(), cfg)
         return cmd_doctor(p, iface)
     }
     if cmd == "preflight" {
-        let p = cli_parse(args, "i".clone())
+        let p = cli_parse(args, "i")
         let iface = cmd_iface(p.clone(), cfg)
         return cmd_preflight(p, cfg, iface)
     }
     if cmd == "tools" {
-        return cmd_tools(sub_parse(args, "".clone()))
+        return cmd_tools(sub_parse(args, ""))
     }
     if cmd == "ecosystem" {
         return cmd_ecosystem()
     }
     if cmd == "server" {
-        let p = sub_parse(args, "p".clone())
+        let p = sub_parse(args, "p")
         let iface = cmd_iface(p.clone(), cfg.clone())
         return cmd_server(p, cfg, iface)
     }
     if cmd == "report" {
-        return cmd_report(sub_parse(args, "".clone()))
+        return cmd_report(sub_parse(args, ""))
     }
     if cmd == "watch" {
-        let p = cli_parse(args, "i".clone())
+        let p = cli_parse(args, "i")
         return cmd_watch(p, cfg)
     }
     if cmd == "reset" {
         return cmd_reset()
     }
     if cmd == "setup" {
-        return cmd_setup(cli_parse(args, "".clone()), cfg)
+        return cmd_setup(cli_parse(args, ""), cfg)
     }
     if cmd == "update" {
-        return cmd_update(cli_parse(args, "".clone()))
+        return cmd_update(cli_parse(args, ""))
     }
     if cmd == "ui" || cmd == "menubar" {
-        return cmd_ui(cli_parse(args, "".clone()))
+        return cmd_ui(cli_parse(args, ""))
     }
     if cmd == "crack" {
-        let p = cli_parse(args, "tw".clone())
+        let p = cli_parse(args, "tw")
         return cmd_crack(p, cfg)
     }
     if cmd == "privilege" {
-        return cmd_privilege(sub_parse(args, "".clone()))
+        return cmd_privilege(sub_parse(args, ""))
     }
     if cmd == "version" {
         outln(version_line())
@@ -197,7 +198,7 @@ pub fn run_cli() -> u8 needs { std.sys.Host, http.Client } {
     let _ = hb_maybe_send()
     let args = std.os.args()
     if args.len() == 0 {
-        let p = cli_parse([], "itdo".clone())
+        let p = cli_parse([], "itdo")
         let cfg = cfg_load()
         if cmd_apply_flags(mut cfg, p.clone()) { let _ = cfg_save(cfg.clone()) }
         return cmd_audit(p, cfg)
@@ -213,7 +214,7 @@ pub fn run_cli() -> u8 needs { std.sys.Host, http.Client } {
     }
     // A leading flag means the root command (`nowifi --json`, `nowifi -p`, `nowifi -t URL`).
     if first.starts_with("-") {
-        let p = cli_parse(args.clone(), "itdo".clone())
+        let p = cli_parse(args.clone(), "itdo")
         let cfg = cfg_load()
         if cmd_apply_flags(mut cfg, p.clone()) { let _ = cfg_save(cfg.clone()) }
         if cli_bool(p.clone(), "probe-only") || cli_alias_bool(p.clone(), "probe-only", "p") || cli_bool(p.clone(), "dry-run") {
@@ -261,7 +262,7 @@ test "version line names the Blood build" {
 }
 
 test "sub_args slices from an index" {
-    let a = sub_args(["x".clone(), "y".clone(), "z".clone()], 1)
+    let a = sub_args(["x", "y", "z"], 1)
     assert a.len() == 2
     assert a[0] == "y"
     assert a[1] == "z"

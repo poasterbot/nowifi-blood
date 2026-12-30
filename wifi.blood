@@ -346,9 +346,9 @@ pub fn wifi_set_mac(iface: str, mac: str) -> bool needs { std.sys.Process } {
     let m = wifi_norm_mac(mac)
     if m.is_empty() { return false }
     let out = if wifi_is_root() {
-        run_cmd("ifconfig", [iface.clone(), "ether".clone(), m.clone()])
+        run_cmd("ifconfig", [iface.clone(), "ether", m.clone()])
     } else {
-        run_cmd("sudo", ["-n", "ifconfig".clone(), iface.clone(), "ether".clone(), m.clone()])
+        run_cmd("sudo", ["-n", "ifconfig", iface.clone(), "ether", m.clone()])
     }
     out.ok
 }
@@ -356,9 +356,9 @@ pub fn wifi_set_mac(iface: str, mac: str) -> bool needs { std.sys.Process } {
 /// Renew the DHCP lease on an interface.
 pub fn wifi_renew_dhcp(iface: str) -> bool needs { std.sys.Process } {
     let out = if wifi_is_root() {
-        run_cmd_timeout("ipconfig", ["set".clone(), iface.clone(), "DHCP".clone()], 20)
+        run_cmd_timeout("ipconfig", ["set", iface.clone(), "DHCP"], 20)
     } else {
-        run_cmd_timeout("sudo", ["-n".clone(), "ipconfig".clone(), "set".clone(), iface.clone(), "DHCP".clone()], 20)
+        run_cmd_timeout("sudo", ["-n", "ipconfig", "set", iface.clone(), "DHCP"], 20)
     }
     out.ok
 }
@@ -409,7 +409,7 @@ pub fn wifi_arp_table() -> Vec<ArpEntry> needs { std.sys.Process } {
 
 /// RFC 8908 captive-portal API URL from DHCP option 114 (via ipconfig getpacket).
 pub fn wifi_capport_url(iface: str) -> str needs { std.sys.Process } {
-    let out = run_cmd("ipconfig", ["getpacket".clone(), iface.clone()])
+    let out = run_cmd("ipconfig", ["getpacket", iface.clone()])
     if !out.ok { return "" }
     for line in out.stdout.lines() {
         let t = line.trim()
@@ -460,7 +460,7 @@ pub fn wifi_dns_search_domain() -> str needs { std.sys.Process } {
 
 /// DHCP option 121 classless static routes advertised on an interface.
 pub fn wifi_dhcp_routes(iface: str) -> Vec<DhcpRoute> needs { std.sys.Process } {
-    let out = run_cmd("ipconfig", ["getpacket".clone(), iface.clone()])
+    let out = run_cmd("ipconfig", ["getpacket", iface.clone()])
     let res: Vec<DhcpRoute> = []
     if !out.ok { return res }
     for line in out.stdout.lines() {
@@ -528,7 +528,7 @@ pub fn wifi_service_for(iface: str) -> str needs { std.sys.Process } {
 /// Point the system SOCKS proxy of `iface`'s service at 127.0.0.1:port.
 pub fn wifi_set_socks_proxy(iface: str, port: u64) -> bool needs { std.sys.Process } {
     let svc = wifi_service_for(iface)
-    let a = run_cmd("networksetup", ["-setsocksfirewallproxy".clone(), svc.clone(), "127.0.0.1".clone(), "${port}"])
+    let a = run_cmd("networksetup", ["-setsocksfirewallproxy", svc.clone(), "127.0.0.1", "${port}"])
     if !a.ok { return false }
     let b = run_cmd("networksetup", ["-setsocksfirewallproxystate", svc, "on"])
     b.ok
@@ -546,16 +546,16 @@ pub fn wifi_set_http_proxy(iface: str, host: str, port: u64, user: str, pass: st
     let svc = wifi_service_for(iface)
     let p = "${port}"
     if user.is_empty() {
-        let a = run_cmd("networksetup", ["-setwebproxy".clone(), svc.clone(), host.clone(), p.clone()])
-        let b = run_cmd("networksetup", ["-setsecurewebproxy".clone(), svc.clone(), host.clone(), p.clone()])
-        let c = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "on".clone()])
-        let d = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "on".clone()])
+        let a = run_cmd("networksetup", ["-setwebproxy", svc.clone(), host.clone(), p.clone()])
+        let b = run_cmd("networksetup", ["-setsecurewebproxy", svc.clone(), host.clone(), p.clone()])
+        let c = run_cmd("networksetup", ["-setwebproxystate", svc.clone(), "on"])
+        let d = run_cmd("networksetup", ["-setsecurewebproxystate", svc.clone(), "on"])
         a.ok && b.ok && c.ok && d.ok
     } else {
-        let a = run_cmd("networksetup", ["-setwebproxy".clone(), svc.clone(), host.clone(), p.clone(), "on".clone(), user.clone(), pass.clone()])
-        let b = run_cmd("networksetup", ["-setsecurewebproxy".clone(), svc.clone(), host.clone(), p.clone(), "on".clone(), user.clone(), pass.clone()])
-        let c = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "on".clone()])
-        let d = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "on".clone()])
+        let a = run_cmd("networksetup", ["-setwebproxy", svc.clone(), host.clone(), p.clone(), "on", user.clone(), pass.clone()])
+        let b = run_cmd("networksetup", ["-setsecurewebproxy", svc.clone(), host.clone(), p.clone(), "on", user.clone(), pass.clone()])
+        let c = run_cmd("networksetup", ["-setwebproxystate", svc.clone(), "on"])
+        let d = run_cmd("networksetup", ["-setsecurewebproxystate", svc.clone(), "on"])
         a.ok && b.ok && c.ok && d.ok
     }
 }
@@ -563,8 +563,8 @@ pub fn wifi_set_http_proxy(iface: str, host: str, port: u64, user: str, pass: st
 /// Turn the macOS web + HTTPS proxies off for `iface`'s service.
 pub fn wifi_clear_http_proxy(iface: str) -> bool needs { std.sys.Process } {
     let svc = wifi_service_for(iface)
-    let a = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "off".clone()])
-    let b = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "off".clone()])
+    let a = run_cmd("networksetup", ["-setwebproxystate", svc.clone(), "off"])
+    let b = run_cmd("networksetup", ["-setsecurewebproxystate", svc.clone(), "off"])
     a.ok && b.ok
 }
 
@@ -572,9 +572,9 @@ pub fn wifi_clear_http_proxy(iface: str) -> bool needs { std.sys.Process } {
 pub fn wifi_join(iface: str, ssid: str, password: str) -> bool needs { std.sys.Process } {
     if ssid.is_empty() { return false }
     let out = if password.is_empty() {
-        run_cmd_timeout("networksetup", ["-setairportnetwork".clone(), iface.clone(), ssid.clone()], 45)
+        run_cmd_timeout("networksetup", ["-setairportnetwork", iface.clone(), ssid.clone()], 45)
     } else {
-        run_cmd_timeout("networksetup", ["-setairportnetwork".clone(), iface.clone(), ssid.clone(), password.clone()], 45)
+        run_cmd_timeout("networksetup", ["-setairportnetwork", iface.clone(), ssid.clone(), password.clone()], 45)
     }
     out.ok
 }

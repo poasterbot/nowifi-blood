@@ -67,37 +67,37 @@ pub fn score_network(n: ScannedNet, ts: str) -> NetScore {
     let sec = n.security.clone()
     if sec == "Open" || sec.is_empty() {
         score -= 50
-        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "No encryption".clone(), Description: "Network transmits all data in cleartext. Anyone nearby can intercept traffic.".clone(), Remediation: "Enable WPA3-Personal or WPA2-Personal with a strong passphrase.".clone() })
+        findings.push(ScoreFinding { Severity: "critical", Title: "No encryption", Description: "Network transmits all data in cleartext. Anyone nearby can intercept traffic.", Remediation: "Enable WPA3-Personal or WPA2-Personal with a strong passphrase." })
     } else if sec.contains("WEP") {
         score -= 45
-        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "WEP encryption (broken)".clone(), Description: "WEP can be cracked in minutes. Equivalent to no encryption.".clone(), Remediation: "Upgrade to WPA3-Personal or WPA2-Personal immediately.".clone() })
+        findings.push(ScoreFinding { Severity: "critical", Title: "WEP encryption (broken)", Description: "WEP can be cracked in minutes. Equivalent to no encryption.", Remediation: "Upgrade to WPA3-Personal or WPA2-Personal immediately." })
     } else if sec == "WPA" {
         score -= 40
-        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "WPA (TKIP) — deprecated and vulnerable".clone(), Description: "WPA1/TKIP was deprecated in 2012 and banned from Wi-Fi Alliance certification in 2020. Vulnerable to TKIP MIC attacks (Beck-Tews), RC4 keystream reuse, and PMKID capture.".clone(), Remediation: "Upgrade firmware to WPA2-AES/CCMP or WPA3. Disable TKIP mode.".clone() })
+        findings.push(ScoreFinding { Severity: "critical", Title: "WPA (TKIP) — deprecated and vulnerable", Description: "WPA1/TKIP was deprecated in 2012 and banned from Wi-Fi Alliance certification in 2020. Vulnerable to TKIP MIC attacks (Beck-Tews), RC4 keystream reuse, and PMKID capture.", Remediation: "Upgrade firmware to WPA2-AES/CCMP or WPA3. Disable TKIP mode." })
     } else if sec.contains("WPA2") && !sec.contains("Enterprise") {
         score -= 5
-        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA2-Personal (adequate)".clone(), Description: "Standard encryption. Vulnerable to offline dictionary attacks on weak passwords.".clone(), Remediation: "Consider upgrading to WPA3. Use a strong passphrase (12+ random characters).".clone() })
+        findings.push(ScoreFinding { Severity: "info", Title: "WPA2-Personal (adequate)", Description: "Standard encryption. Vulnerable to offline dictionary attacks on weak passwords.", Remediation: "Consider upgrading to WPA3. Use a strong passphrase (12+ random characters)." })
     } else if sec.contains("WPA3") {
-        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA3 encryption (strong)".clone(), Description: "Current best standard. Resistant to offline dictionary attacks.".clone(), Remediation: "None needed. Ensure SAE transition mode is disabled if not needed.".clone() })
+        findings.push(ScoreFinding { Severity: "info", Title: "WPA3 encryption (strong)", Description: "Current best standard. Resistant to offline dictionary attacks.", Remediation: "None needed. Ensure SAE transition mode is disabled if not needed." })
     } else if sec.contains("Enterprise") {
-        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA2/3-Enterprise (strong)".clone(), Description: "Per-user authentication via RADIUS. Strong when properly configured.".clone(), Remediation: "Ensure RADIUS certificate validation is enforced on all clients.".clone() })
+        findings.push(ScoreFinding { Severity: "info", Title: "WPA2/3-Enterprise (strong)", Description: "Per-user authentication via RADIUS. Strong when properly configured.", Remediation: "Ensure RADIUS certificate validation is enforced on all clients." })
     }
     if n.wps {
         score -= 25
-        findings.push(ScoreFinding { Severity: "high".clone(), Title: "WPS enabled".clone(), Description: "WiFi Protected Setup is vulnerable to Pixie-Dust attack (~30% of APs) and PIN brute force.".clone(), Remediation: "Disable WPS in router settings.".clone() })
+        findings.push(ScoreFinding { Severity: "high", Title: "WPS enabled", Description: "WiFi Protected Setup is vulnerable to Pixie-Dust attack (~30% of APs) and PIN brute force.", Remediation: "Disable WPS in router settings." })
     }
     if (sec == "Open" || sec.is_empty()) && n.portal_likely {
         score -= 10
-        findings.push(ScoreFinding { Severity: "high".clone(), Title: "Captive portal on open network".clone(), Description: "Captive portal provides access control but NOT encryption. All post-auth traffic is unencrypted.".clone(), Remediation: "Implement WPA2/3 with portal (Passpoint/Hotspot 2.0).".clone() })
+        findings.push(ScoreFinding { Severity: "high", Title: "Captive portal on open network", Description: "Captive portal provides access control but NOT encryption. All post-auth traffic is unencrypted.", Remediation: "Implement WPA2/3 with portal (Passpoint/Hotspot 2.0)." })
     }
     if sec == "Open" || n.portal_likely {
-        findings.push(ScoreFinding { Severity: "medium".clone(), Title: "Client isolation unknown".clone(), Description: "Cannot verify client isolation without connecting. If disabled, devices on this network can attack each other.".clone(), Remediation: "Enable AP isolation / Private VLAN on all guest networks.".clone() })
+        findings.push(ScoreFinding { Severity: "medium", Title: "Client isolation unknown", Description: "Cannot verify client isolation without connecting. If disabled, devices on this network can attack each other.", Remediation: "Enable AP isolation / Private VLAN on all guest networks." })
     }
     if n.signal > -50 {
-        findings.push(ScoreFinding { Severity: "info".clone(), Title: "Strong signal (close proximity)".clone(), Description: "Signal: ${n.signal} dBm. Attacker within ~10m range.".clone(), Remediation: "Reduce transmit power if network doesn't need wide coverage.".clone() })
+        findings.push(ScoreFinding { Severity: "info", Title: "Strong signal (close proximity)", Description: "Signal: ${n.signal} dBm. Attacker within ~10m range.".clone(), Remediation: "Reduce transmit power if network doesn't need wide coverage." })
     }
     if n.ssid.is_empty() || n.ssid == "<hidden>" {
-        findings.push(ScoreFinding { Severity: "low".clone(), Title: "Hidden SSID".clone(), Description: "SSID is hidden but easily discovered via probe requests. Provides zero security benefit.".clone(), Remediation: "Unhide the SSID.".clone() })
+        findings.push(ScoreFinding { Severity: "low", Title: "Hidden SSID", Description: "SSID is hidden but easily discovered via probe requests. Provides zero security benefit.", Remediation: "Unhide the SSID." })
     }
     if score < 0 { score = 0 }
     NetScore {
@@ -179,7 +179,7 @@ test "grades follow upstream thresholds" {
 }
 
 fn test_net(sec: str, signal: i64) -> ScannedNet {
-    ScannedNet { ssid: "Test".clone(), bssid: "aa:bb:cc:dd:ee:ff".clone(), channel: 36, signal, security: sec.clone(), wps: false, clients: 0, portal_likely: false }
+    ScannedNet { ssid: "Test", bssid: "aa:bb:cc:dd:ee:ff", channel: 36, signal, security: sec.clone(), wps: false, clients: 0, portal_likely: false }
 }
 
 test "open network loses 50 points and gets critical finding" {
@@ -226,7 +226,7 @@ test "summary counts grades and findings" {
 }
 
 test "score envelope encodes connected as null when absent" {
-    let env = ScoreEnvelope { connected: .None, report: ScoreReport { Timestamp: "t".clone(), Interface: "en1".clone(), Location: "".clone(), Networks: [], Summary: score_summary([]) } }
+    let env = ScoreEnvelope { connected: .None, report: ScoreReport { Timestamp: "t", Interface: "en1", Location: "", Networks: [], Summary: score_summary([]) } }
     let js = std.json.encode(env)
     assert js.contains("\"connected\":null")
     assert js.contains("\"TotalNetworks\":0")

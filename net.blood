@@ -258,14 +258,14 @@ pub fn net_dns_ask(server: str, domain: str, timeout_ms: u64) -> Option<str> nee
 
 /// ICMP echo reachability via the system ping (no raw sockets needed).
 pub fn net_ping(host: str, timeout_s: u64) -> bool needs { std.sys.Process } {
-    let out = run_cmd_timeout("ping", ["-c".clone(), "1".clone(), "-W".clone(), "1000".clone(), "-t".clone(), "${timeout_s}", host.clone()], timeout_s + 3)
+    let out = run_cmd_timeout("ping", ["-c", "1", "-W", "1000", "-t", "${timeout_s}", host.clone()], timeout_s + 3)
     if out.ok && (out.stdout.contains(" 1 packets received") || out.stdout.contains(" 1 received")) { return true }
     false
 }
 
 /// ICMPv6 echo reachability.
 pub fn net_ping6(host: str) -> bool needs { std.sys.Process } {
-    let out = run_cmd_timeout("ping6", ["-c".clone(), "1".clone(), host.clone()], 4)
+    let out = run_cmd_timeout("ping6", ["-c", "1", host.clone()], 4)
     if out.ok && (out.stdout.contains(" 1 packets received") || out.stdout.contains(" 1 received")) { return true }
     false
 }
