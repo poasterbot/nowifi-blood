@@ -1,0 +1,317 @@
+// Pre-authentication leak enumeration: which protocols and ports answer
+// before logging in to a captive portal. Mirrors upstream nowifi's probes:
+// DNS to public resolvers, ICMP, IPv6, HTTPS, whitelisted domains, common
+// egress ports, QUIC, NTP and DoH.
+namespace nowifi
+
+pub struct SignalResult {
+    open: bool
+    details: str
+}
+
+pub struct WhitelistResult {
+    domain: str
+    open: bool
+    status_code: u16
+    redirected: bool
+    details: str
+}
+
+pub struct PortResult {
+    port: u64
+    protocol: str
+    open: bool
+    service: str
+    details: str
+}
+
+pub struct Topology {
+    subnet: str
+    gateway: str
+    hosts_alive: u64
+    details: str
+}
+
+pub struct ProbeResults {
+    dns: SignalResult
+    icmp: SignalResult
+    ipv6: SignalResult
+    cloudflare: SignalResult
+    whitelists: Vec<WhitelistResult>
+    open_ports: Vec<PortResult>
+    quic: PortResult
+    ntp: PortResult
+    doh: PortResult
+    topology: Topology
+}
+
+pub fn probe_empty() -> ProbeResults {
+    ProbeResults {
+        dns: SignalResult { open: false, details: "" },
+        icmp: SignalResult { open: false, details: "" },
+        ipv6: SignalResult { open: false, details: "" },
+        cloudflare: SignalResult { open: false, details: "" },
+        whitelists: [],
+        open_ports: [],
+        quic: PortResult { port: 443, protocol: "udp", open: false, service: "QUIC/HTTP3", details: "" },
+        ntp: PortResult { port: 123, protocol: "udp", open: false, service: "NTP", details: "" },
+        doh: PortResult { port: 443, protocol: "doh", open: false, service: "DNS-over-HTTPS", details: "" },
+        topology: Topology { subnet: "", gateway: "", hosts_alive: 0, details: "" },
+    }
+}
+
+/// Service names for well-known ports (same table as upstream).
+pub fn probe_service_name(port: u64) -> str {
+    match port {
+        22 => "SSH", 25 => "SMTP", 53 => "DNS", 80 => "HTTP", 110 => "POP3", 123 => "NTP",
+        143 => "IMAP", 443 => "HTTPS", 465 => "SMTPS", 500 => "IKE/IPSec", 587 => "Submission",
+        853 => "DNS-over-TLS", 993 => "IMAPS", 995 => "POP3S", 1194 => "OpenVPN", 1723 => "PPTP",
+        3478 => "STUN/TURN", 3479 => "STUN/TURN", 4500 => "IPSec NAT-T", 5060 => "SIP",
+        5061 => "SIPS", 5223 => "Apple Push", 8080 => "HTTP Alt", 8443 => "HTTPS Alt",
+        41641 => "Tailscale", 51820 => "WireGuard", _ => "unknown",
+    }
+}
+
+/// Candidate egress ports scanned on the gateway / 1.1.1.1.
+pub fn probe_candidate_ports() -> Vec<u64> {
+    [53u64, 80, 443, 123, 853, 8080, 8443, 500, 4500, 993, 995, 1194, 1723, 5223, 51820, 41641, 22, 25, 587, 465, 143, 110, 5060, 5061, 3478, 3479]
+}
+
+/// External DNS resolvers reachable with a real A query.
+pub fn probe_dns() -> SignalResult needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let resolvers: Vec<(str, str)> = [("1.1.1.1", "Cloudflare"), ("8.8.8.8", "Google"), ("9.9.9.9", "Quad9")]
+    let names: Vec<str> = []
+    for r in resolvers {
+        let ans = net_dns_ask(r.0, "example.com", 2000) ?? ""
+        if !ans.is_empty() { names.push(r.1.clone()) }
+    }
+    if names.len() > 0 {
+        let list = ""
+        for n in names {
+            if !list.is_empty() { list.push(", ") }
+            list.push(n)
+        }
+        return SignalResult { open: true, details: "External DNS reachable: ${list}" }
+    }
+    SignalResult { open: false, details: "No external DNS resolvers reachable" }
+}
+
+/// ICMP echo to Cloudflare and Google DNS.
+pub fn probe_icmp() -> SignalResult needs { std.sys.Process } {
+    let reached: Vec<str> = []
+    if net_ping("1.1.1.1", 2) { reached.push("Cloudflare (1.1.1.1)") }
+    if net_ping("8.8.8.8", 2) { reached.push("Google DNS (8.8.8.8)") }
+    if reached.len() > 0 {
+        let list = ""
+        for n in reached {
+            if !list.is_empty() { list.push(", ") }
+            list.push(n)
+        }
+        return SignalResult { open: true, details: "ICMP open to: ${list}" }
+    }
+    SignalResult { open: false, details: "ICMP blocked to external hosts" }
+}
+
+/// IPv6 leak: global IPv6 address present and an IPv6 TCP handshake succeeds.
+pub fn probe_ipv6(iface: str) -> SignalResult needs { std.sys.Process, std.sys.Dns, std.sys.Net } {
+    let addr = wifi_ipv6_addr(iface)
+    if addr.is_empty() {
+        return SignalResult { open: false, details: "No global IPv6 address on interface" }
+    }
+    if net_tcp_open("2606:4700::6810:85e5", 80, 4000) {
+        return SignalResult { open: true, details: "IPv6 unfiltered! Connected to cloudflare.com [2606:4700::6810:85e5]" }
+    }
+    if net_tcp_open("2607:f8b0:4004:800::200e", 80, 4000) {
+        return SignalResult { open: true, details: "IPv6 unfiltered! Connected to google.com [2607:f8b0:4004:800::200e]" }
+    }
+    SignalResult { open: false, details: "IPv6 address ${addr} present but no external connectivity" }
+}
+
+/// HTTPS reachability of one URL with a label ("Cloudflare: HTTP 301").
+pub fn probe_https(url: str, label: str) -> SignalResult needs { http.Client, std.sys.Clock } {
+    let r = http_get(url, "", 8000)
+    if !r.ok {
+        return SignalResult { open: false, details: "${label}: ${r.err}" }
+    }
+    SignalResult { open: r.status < 500, details: "${label}: HTTP ${r.status}" }
+}
+
+pub fn probe_whitelist_targets() -> Vec<(str, str)> {
+    [
+        ("captive.apple.com", "http://captive.apple.com/hotspot-detect.html"),
+        ("connectivitycheck.gstatic.com", "http://connectivitycheck.gstatic.com/generate_204"),
+        ("clients3.google.com", "http://clients3.google.com/generate_204"),
+        ("www.msftconnecttest.com", "http://www.msftconnecttest.com/connecttest.txt"),
+        ("cloudflare.com", "https://cloudflare.com"),
+        ("1.1.1.1", "https://1.1.1.1"),
+        ("www.apple.com", "https://www.apple.com"),
+        ("www.google.com", "https://www.google.com"),
+        ("login.microsoftonline.com", "https://login.microsoftonline.com"),
+        ("facebook.com", "https://facebook.com"),
+        ("stripe.com", "https://stripe.com"),
+        ("js.stripe.com", "https://js.stripe.com"),
+        ("checkout.stripe.com", "https://checkout.stripe.com"),
+        ("*.adyen.com", "https://www.adyen.com"),
+        ("cdn.cloudflare.com", "https://cdn.cloudflare.com"),
+        ("cdnjs.cloudflare.com", "https://cdnjs.cloudflare.com"),
+        ("panasonic.aero", "https://www.panasonic.aero"),
+        ("dns.google", "https://dns.google"),
+        ("cloudflare-dns.com", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"),
+        ("icloud.com", "https://www.icloud.com"),
+        ("imessage.apple.com", "https://init.push.apple.com"),
+        ("whatsapp.com", "https://web.whatsapp.com"),
+    ]
+}
+
+fn probe_looks_like_portal(final_url: str, orig_url: str) -> bool {
+    let fh = std.text.ascii_lower_str(net_url_host(final_url))
+    let oh = std.text.ascii_lower_str(net_url_host(orig_url))
+    if !oh.is_empty() && !fh.is_empty() && !fh.contains(oh) && !oh.contains(fh) { return true }
+    let fl = std.text.ascii_lower_str(final_url)
+    let pats = ["login", "portal", "captive", "auth", "hotspot", "splash", "guest"]
+    for p in pats {
+        if fl.contains(p) { return true }
+    }
+    false
+}
+
+/// Probe the 22 commonly whitelisted destinations (sequential, 3s timeout each).
+pub fn probe_whitelists() -> Vec<WhitelistResult> needs { http.Client, std.sys.Clock } {
+    let out: Vec<WhitelistResult> = []
+    for t in probe_whitelist_targets() {
+        let r = http_get(t.1, "", 3000)
+        if !r.ok {
+            let d = if std.text.ascii_lower_str(r.err).contains("timeout") { "Timeout" } else { "Connection refused/failed" }
+            out.push(WhitelistResult { domain: t.0.clone(), open: false, status_code: 0, redirected: false, details: d })
+            continue
+        }
+        let redirected = r.final_url != t.1 && probe_looks_like_portal(r.final_url, t.1)
+        if redirected {
+            out.push(WhitelistResult { domain: t.0.clone(), open: false, status_code: r.status, redirected: true, details: "Redirected to portal: ${r.final_url}" })
+        } else if r.status < 400 {
+            out.push(WhitelistResult { domain: t.0.clone(), open: true, status_code: r.status, redirected: false, details: "Accessible (HTTP ${r.status})" })
+        } else {
+            out.push(WhitelistResult { domain: t.0.clone(), open: false, status_code: r.status, redirected: false, details: "HTTP ${r.status}" })
+        }
+    }
+    out
+}
+
+/// TCP connect scan of the candidate egress ports on `target_ip`.
+pub fn probe_ports(target_ip: str) -> Vec<PortResult> needs { std.sys.Dns, std.sys.Net } {
+    let out: Vec<PortResult> = []
+    for p in probe_candidate_ports() {
+        let svc = probe_service_name(p)
+        let open = net_tcp_open(target_ip, p.to_u16(), 600)
+        let details = if open { "TCP/${p} (${svc}) open" } else { "TCP/${p} closed" }
+        out.push(PortResult { port: p, protocol: "tcp", open, service: svc, details })
+    }
+    out
+}
+
+/// QUIC (UDP/443) probe with a minimal Initial-shaped packet.
+pub fn probe_quic(target_ip: str) -> PortResult needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let payload: Vec<u8> = [0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00].to_vec()
+    let got = net_udp_exchange(target_ip, 443, payload, 1500)
+    if got is .Some(_) {
+        return PortResult { port: 443, protocol: "udp", open: true, service: "QUIC/HTTP3", details: "UDP/443 (QUIC) open to ${target_ip}" }
+    }
+    PortResult { port: 443, protocol: "udp", open: false, service: "QUIC/HTTP3", details: "UDP/443 (QUIC) blocked" }
+}
+
+/// NTP (UDP/123) probe against pool.ntp.org, time.google.com, time.cloudflare.com.
+pub fn probe_ntp() -> PortResult needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let servers = ["pool.ntp.org", "time.google.com", "time.cloudflare.com"]
+    for s in servers {
+        let ip = net_resolve_v4(s)
+        if ip.is_empty() { continue }
+        if net_udp_exchange(ip, 123, net_ntp_packet(), 1500) is .Some(_) {
+            return PortResult { port: 123, protocol: "udp", open: true, service: "NTP", details: "NTP open to ${s} (${ip})" }
+        }
+    }
+    PortResult { port: 123, protocol: "udp", open: false, service: "NTP", details: "NTP (UDP/123) blocked to all tested servers" }
+}
+
+/// DoH reachability (Cloudflare and Google JSON endpoints).
+pub fn probe_doh() -> PortResult needs { http.Client, std.sys.Clock } {
+    let r = http_get("https://cloudflare-dns.com/dns-query?name=example.com&type=A", "", 5000)
+    if r.ok && r.status == 200 {
+        return PortResult { port: 443, protocol: "doh", open: true, service: "DNS-over-HTTPS", details: "DoH reachable via Cloudflare DoH" }
+    }
+    let g = http_get("https://dns.google/resolve?name=example.com&type=A", "", 5000)
+    if g.ok && g.status == 200 {
+        return PortResult { port: 443, protocol: "doh", open: true, service: "DNS-over-HTTPS", details: "DoH reachable via Google DoH" }
+    }
+    PortResult { port: 443, protocol: "doh", open: false, service: "DNS-over-HTTPS", details: "DoH endpoints not reachable" }
+}
+
+/// Subnet topology: gateway and local IP (no active host sweep by default).
+pub fn probe_topology(iface: str, gateway: str) -> Topology needs { std.sys.Process } {
+    let ip = wifi_local_ip(iface)
+    if ip.is_empty() || gateway.is_empty() {
+        return Topology { subnet: "", gateway: gateway.clone(), hosts_alive: 0, details: "" }
+    }
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return Topology { subnet: "", gateway: gateway.clone(), hosts_alive: 0, details: "" }
+    }
+    let subnet = "${parts[0]}.${parts[1]}.${parts[2]}.0/24"
+    Topology { subnet, gateway: gateway.clone(), hosts_alive: 1, details: "local ${ip}, gateway ${gateway}" }
+}
+
+/// Run every probe (same order as upstream). `fast` skips stealth sleeps.
+pub fn probe_all(iface: str, fast: bool) -> ProbeResults needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env } {
+    let r = probe_empty()
+    r.dns = probe_dns()
+    if !fast { std.time.sleep(std.time.millis(50)) }
+    r.icmp = probe_icmp()
+    r.ipv6 = probe_ipv6(iface)
+    r.cloudflare = probe_https("https://1.1.1.1", "Cloudflare")
+    r.whitelists = probe_whitelists()
+    r.open_ports = probe_ports("1.1.1.1")
+    r.quic = probe_quic("1.1.1.1")
+    r.ntp = probe_ntp()
+    r.doh = probe_doh()
+    r.topology = probe_topology(iface, wifi_gateway())
+    r
+}
+
+/// Captive-portal-resistant internet check: quorum of 3 (TLS to 1.1.1.1, TLS
+/// to 9.9.9.9, random-token HTTPS 204 from Google). Two must pass.
+pub fn probe_has_internet() -> bool needs { http.Client, std.sys.Clock } {
+    let n: u64 = 0
+    let a = http_get("https://1.1.1.1/", "", 5000)
+    if a.ok { n += 1 }
+    let b = http_get("https://9.9.9.9/", "", 5000)
+    if b.ok { n += 1 }
+    let tok = u_hex64(std.hash.fnv1a(std.bytes.of_str(u_now_rfc3339())))
+    let c = http_get("https://www.google.com/generate_204?nowifi=${tok}", "", 5000)
+    if c.ok && c.status == 204 && c.body.is_empty() { n += 1 }
+    n >= 2
+}
+
+test "service names and candidate ports" {
+    assert probe_service_name(443) == "HTTPS"
+    assert probe_service_name(51820) == "WireGuard"
+    assert probe_service_name(9999) == "unknown"
+    let ports = probe_candidate_ports()
+    assert ports.contains(443)
+    assert ports.contains(53)
+    assert ports.len() == 26
+}
+
+test "whitelist targets include inflight payment domains" {
+    let t = probe_whitelist_targets()
+    assert t.len() == 22
+    let found = false
+    for x in t {
+        if x.0 == "stripe.com" { found = true }
+    }
+    assert found
+}
+
+test "portal redirect heuristic" {
+    assert probe_looks_like_portal("http://10.0.0.1/login?next=x", "http://captive.apple.com/hotspot-detect.html")
+    assert !probe_looks_like_portal("https://www.google.com/", "https://www.google.com/")
+    assert probe_looks_like_portal("https://portal.example.com/", "https://www.apple.com/")
+}

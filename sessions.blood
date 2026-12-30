@@ -1,0 +1,76 @@
+// Session history: every root `nowifi` run is appended to ~/.nowifi/sessions.json.
+namespace nowifi
+
+@derive(std.Json)
+pub struct SessionResult {
+    id: str
+    name: str
+    success: bool
+    finding: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct Session {
+    id: str
+    timestamp: str
+    ssid: str
+    gateway: str
+    vendor: str
+    portal_type: str
+    bypass: str
+    success: bool
+    duration_ms: u64
+    results: Vec<SessionResult>
+}
+
+pub fn sess_path() -> str needs { std.sys.Env } {
+    u_state_path("sessions.json")
+}
+
+/// All saved sessions, newest first.
+pub fn sess_load() -> Vec<Session> needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(sess_path())? } catch { _ => return [] }
+    if text.trim().is_empty() { return [] }
+    let list = std.json.decode<Vec<Session>>(text) ?? return []
+    list
+}
+
+pub fn sess_save(sessions: Vec<Session>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !u_ensure_state_dir() { return false }
+    let data = "${std.json.encode(sessions)}\n"
+    try { std.sys.Fs.write_atomic(sess_path(), std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+/// Prepend a session (newest first) and keep at most 100 entries.
+pub fn sess_append(s: Session) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<Session> = [s.clone()]
+    for old in sess_load() {
+        if all.len() >= 100 { break }
+        all.push(old.clone())
+    }
+    sess_save(all)
+}
+
+pub fn sess_clear() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = sess_path()
+    try { std.sys.Fs.remove(path)?; true } catch { _ => true }
+}
+
+pub fn sess_to_result(r: BypassResult) -> SessionResult {
+    SessionResult { id: r.id.clone(), name: r.name.clone(), success: r.success, finding: r.finding, details: r.details.clone() }
+}
+
+pub fn sess_new(id: str, ssid: str, gateway: str, vendor: str, portal_type: str, bypass: str, success: bool, duration_ms: u64, results: Vec<SessionResult>) -> Session needs { std.sys.Clock } {
+    Session { id: id.clone(), timestamp: u_now_rfc3339(), ssid: ssid.clone(), gateway: gateway.clone(), vendor: vendor.clone(), portal_type: portal_type.clone(), bypass: bypass.clone(), success, duration_ms, results: results.clone() }
+}
+
+test "session JSON round trips" {
+    let s = Session { id: "s1".clone(), timestamp: "2026-01-01T00:00:00Z".clone(), ssid: "Cafe".clone(), gateway: "10.0.0.1".clone(), vendor: "".clone(), portal_type: "http_redirect".clone(), bypass: "cna_useragent_spoof".clone(), success: true, duration_ms: 1234, results: [SessionResult { id: "cna_useragent_spoof".clone(), name: "CNA UA spoof".clone(), success: true, finding: false, details: "ok".clone() }] }
+    let enc = std.json.encode(s)
+    let back = std.json.decode<Session>(enc) ?? Session { id: "".clone(), timestamp: "".clone(), ssid: "".clone(), gateway: "".clone(), vendor: "".clone(), portal_type: "".clone(), bypass: "".clone(), success: false, duration_ms: 0, results: [] }
+    assert back.id == "s1"
+    assert back.success
+    assert back.results.len() == 1
+    assert back.results[0].id == "cna_useragent_spoof"
+}

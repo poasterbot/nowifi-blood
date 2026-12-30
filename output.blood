@@ -1,0 +1,92 @@
+// Terminal output helpers. Failures to write (closed pipe) are ignored so
+// commands never trap on `nowifi ... | head`.
+namespace nowifi
+
+/// Write text to stdout.
+pub fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { _ => false }
+}
+
+/// Write a line to stdout.
+pub fn outln(s: str) needs { std.sys.Stdio } {
+    out("${s}\n")
+}
+
+/// Write a line to stderr.
+pub fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Render a simple +---+ table: header cells, separator, rows.
+pub fn out_table(headers: Vec<str>, rows: Vec<Vec<str>>) needs { std.sys.Stdio } {
+    let n = headers.len()
+    if n == 0 { return }
+    let widths = Vec.filled(n, 0u64)
+    for i in 0..n { widths.items.set(i, headers[i].len()) }
+    for r in rows {
+        for i in 0..n {
+            if i < r.len() && r[i].len() > widths[i] { widths.items.set(i, r[i].len()) }
+        }
+    }
+    let sep = "+"
+    for w in widths { sep.push("-"); for _ in 0..(w + 2) { sep.push("-") }; sep.push("+") }
+    sep.push("\n")
+    out(sep)
+    let h = "|"
+    for i in 0..n { h.push(" ${u_pad_right(headers[i].clone(), widths[i])} |") }
+    h.push("\n")
+    out(h)
+    out(sep)
+    for r in rows {
+        let line = "|"
+        for i in 0..n {
+            let cell = if i < r.len() { r[i].clone() } else { "" }
+            line.push(" ${u_pad_right(cell, widths[i])} |")
+        }
+        line.push("\n")
+        out(line)
+    }
+    out(sep)
+}
+
+/// A boxed paragraph with a title, e.g. the audit summary.
+pub fn out_box(title: str, lines: Vec<str>) needs { std.sys.Stdio } {
+    let width = title.len() + 4
+    for l in lines {
+        if l.len() + 2 > width { width = l.len() + 2 }
+    }
+    let border = "+"
+    for _ in 0..(width + 2) { border.push("-") }
+    border.push("+")
+    out("${border}\n")
+    out("| ${u_pad_right(title, width)} |\n")
+    out("${border}\n")
+    for l in lines {
+        out("| ${u_pad_right(l, width)} |\n")
+    }
+    out("${border}\n")
+}
+
+test "pad helpers" {
+    assert u_pad_right("ab", 4) == "ab  "
+    assert u_pad_left("ab", 4) == "  ab"
+    assert u_pad_right("abcdef", 3) == "abcdef"
+}
+
+test "table renders with borders" {
+    provide { std.sys.Stdio.Capture } {
+        out_table(["A".clone(), "B".clone()], [[ "x".clone(), "yy".clone() ]])
+        let s = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert s.contains("| A | B  |")
+        assert s.contains("| x | yy |")
+    }
+}
+
+test "box renders title and lines" {
+    provide { std.sys.Stdio.Capture } {
+        out_box("Title".clone(), ["one".clone()])
+        let s = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert s.contains("| Title")
+        assert s.contains("| one")
+    }
+}

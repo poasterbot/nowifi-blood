@@ -1,0 +1,280 @@
+// Small shared helpers: text parsing, formatting, time and paths.
+namespace nowifi
+
+pub const U_MAX: u64 = 18446744073709551615
+
+/// Case-insensitive substring test (ASCII folding).
+pub fn u_contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+/// ASCII case-insensitive equality.
+pub fn u_eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+/// Index of `needle` in `s`, or U_MAX when absent.
+pub fn u_find(s: str, needle: str) -> u64 {
+    s.find(needle) ?? U_MAX
+}
+
+/// Index of `needle` in `s` at or after `from`, or U_MAX when absent.
+pub fn u_find_from(s: str, needle: str, from: u64) -> u64 {
+    if from > s.len() { return U_MAX }
+    let tail: view str = s[from..]
+    let rel = tail.find(needle) ?? U_MAX
+    if rel == U_MAX { U_MAX } else { from + rel }
+}
+
+/// Text between the first `a` and the next `b` after it.
+pub fn u_between(s: str, a: str, b: str) -> Option<str> {
+    let start = u_find(s, a)
+    if start == U_MAX { return .None }
+    let from = start + a.len()
+    if from > s.len() { return .None }
+    let rel = u_find_from(s, b, from)
+    if rel == U_MAX { return .None }
+    .Some(s[from..rel].clone())
+}
+
+/// Text after the first `sep`, or the whole string when absent.
+pub fn u_after(s: str, sep: str) -> str {
+    let at = u_find(s, sep)
+    if at == U_MAX { s.clone() } else { s[at + sep.len()..].clone() }
+}
+
+/// Text before the first `sep`, or the whole string when absent.
+pub fn u_before(s: str, sep: str) -> str {
+    let at = u_find(s, sep)
+    if at == U_MAX { s.clone() } else { s[..at].clone() }
+}
+
+/// Remove `prefix` from the front of `s` when present.
+pub fn u_trim_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..].clone() } else { s.clone() }
+}
+
+/// Remove `suffix` from the end of `s` when present.
+pub fn u_trim_suffix(s: str, suffix: str) -> str {
+    if suffix.len() > 0 && s.ends_with(suffix) { s[..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+/// Parse a signed integer, falling back to `d` on garbage.
+pub fn u_i64_or(s: str, d: i64) -> i64 {
+    std.num.parse_i64(s.trim()) ?? d
+}
+
+/// Parse an unsigned integer, falling back to `d` on garbage.
+pub fn u_u64_or(s: str, d: u64) -> u64 {
+    std.num.parse_u64(s.trim()) ?? d
+}
+
+/// Truthy words: 1, true, yes, on (case-insensitive).
+pub fn u_bool(s: str) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    t == "1" || t == "true" || t == "yes" || t == "on" || t == "y"
+}
+
+/// Truthiness of an env var: set and not 0/false/no/off.
+pub fn u_env_flag(name: str) -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { return false }
+    let t = std.text.ascii_lower_str(v.trim())
+    !(t == "0" || t == "false" || t == "no" || t == "off")
+}
+
+/// The user's home directory (HOME, or a sane fallback).
+pub fn u_home() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    if h.is_empty() { "/tmp" } else { h }
+}
+
+/// nowifi's state directory: $HOME/.nowifi
+pub fn u_state_dir() -> str needs { std.sys.Env } {
+    std.path.join(u_home(), ".nowifi")
+}
+
+/// Path inside the state directory.
+pub fn u_state_path(name: str) -> str needs { std.sys.Env } {
+    std.path.join(u_state_dir(), name)
+}
+
+/// Ensure the state directory exists (0700-like; best effort).
+pub fn u_ensure_state_dir() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = u_state_dir()
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if exists { return true }
+    let ok = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    ok
+}
+
+/// Current UTC time as RFC 3339 (second precision when whole).
+pub fn u_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Current UTC time as compact YYYYMMDDTHHMMSSZ.
+pub fn u_now_compact() -> str needs { std.sys.Clock } {
+    let s = u_now_rfc3339()
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= '0' && u <= '9' {
+            out.push_char(c)
+        } else if u == 'T' {
+            out.push("T")
+        } else if u == 'Z' {
+            out.push("Z")
+            break
+        }
+    }
+    out
+}
+
+/// Current wall clock in unix seconds.
+pub fn u_unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+/// Lowercase hex encoding of bytes.
+pub fn u_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// 16-char lowercase hex of a 64-bit value (FNV-1a of text is a stable id).
+pub fn u_hex64(v: u64) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    loop (i: u64 = 0) {
+        if i >= 16 { break }
+        let shift = 60 - i * 4
+        let nib = (v >> shift) & 15
+        out.push(digits[nib..nib + 1].clone())
+        continue(i + 1)
+    }
+    out
+}
+
+/// Stable 64-bit FNV-1a fingerprint of text, as hex.
+pub fn u_fingerprint(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    u_hex64(std.hash.fnv1a(b))
+}
+
+/// Left-pad `s` with spaces to `width` (no truncation).
+pub fn u_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// Right-pad `s` with spaces to `width` (no truncation).
+pub fn u_pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let n = if s.len() >= width { 0 } else { width - s.len() }
+    for _ in 0..n { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// Truncate `s` to `max` bytes on a char boundary, appending "..." when cut.
+pub fn u_truncate(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let mut_end = max
+    if max >= 3 { mut_end = max - 3 }
+    let cut = s.floor_char_boundary(mut_end)
+    let out = s[..cut].clone()
+    out.push("...")
+    out
+}
+
+/// Format a JSON string literal (escapes quotes, backslashes, controls).
+pub fn u_json_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '"' {
+            out.push("\\\"")
+        } else if u == '\\' {
+            out.push("\\\\")
+        } else if u == '\n' {
+            out.push("\\n")
+        } else if u == '\r' {
+            out.push("\\r")
+        } else if u == '\t' {
+            out.push("\\t")
+        } else if u < 32 {
+            out.push("\\u")
+            out.push(u_hex64(u.to_u64())[12..16].clone())
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Quote a string for JSON output when `q` is true, else return it raw.
+pub fn u_json_maybe(s: str, q: bool) -> str {
+    if q { u_json_str(s) } else { s.clone() }
+}
+
+/// True when the string looks like an IPv4 address.
+pub fn u_is_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return false }
+        let v = std.num.parse_u64(p) ?? 999
+        if v > 255 { return false }
+    }
+    true
+}
+
+test "contains_ci folds ASCII case" {
+    assert u_contains_ci("Cisco Meraki", "meraki")
+    assert u_contains_ci("cisco meraki", "MERAKI")
+    assert !u_contains_ci("aruba", "meraki")
+}
+
+test "between and after split text" {
+    assert u_between("a=1&b=2", "a=", "&") == .Some("1")
+    assert u_between("no marker", "x=", "&") is .None
+    assert u_after("http://host/path", "://") == "host/path"
+    assert u_before("host:443", ":") == "host"
+    assert u_trim_prefix("--json", "--") == "json"
+    assert u_trim_suffix("file.json", ".json") == "file"
+}
+
+test "numbers and bools parse with fallbacks" {
+    assert u_u64_or(" 42 ", 7) == 42
+    assert u_u64_or("x", 7) == 7
+    assert u_i64_or("-19", 0) == -19
+    assert u_bool("YES") && u_bool("1") && !u_bool("0") && !u_bool("")
+}
+
+test "hex64 and fingerprint are stable" {
+    assert u_hex64(255) == "00000000000000ff"
+    assert u_fingerprint("en1") == u_fingerprint("en1")
+    assert u_fingerprint("en1") != u_fingerprint("en0")
+    assert u_fingerprint("en1").len() == 16
+}
+
+test "json string escaping" {
+    assert u_json_str("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+}
+
+test "ipv4 check" {
+    assert u_is_ipv4("192.168.0.1")
+    assert !u_is_ipv4("192.168.0")
+    assert !u_is_ipv4("999.1.1.1")
+    assert !u_is_ipv4("example.com")
+}
+
+test "compact timestamp has 16 chars" {
+    provide { std.sys.Clock.Fixed } {
+        assert u_now_compact() == "19700101T000000Z"
+        assert u_now_rfc3339() == "1970-01-01T00:00:00Z"
+    }
+}

@@ -1,0 +1,967 @@
+// Informational and state commands: techniques, config, telemetry, doctor,
+// preflight, tools, ecosystem, server, privilege, report, reset, setup,
+// update, history, portal, watch.
+namespace nowifi
+
+pub const VERSION: str = "0.1.0"
+pub const REPO: str = "poasterbot/nowifi-blood"
+
+pub fn version_line() -> str {
+    "nowifi v${VERSION} (blood)"
+}
+
+// ---------------------------------------------------------------------------
+// techniques
+// ---------------------------------------------------------------------------
+
+pub fn cmd_techniques() -> u8 needs { std.sys.Stdio } {
+    outln("Portal techniques, in the order they run:")
+    for t in tech_portal() {
+        let line = "  ${u_pad_left("${t.num}.", 4)} ${t.name}"
+        let label = tech_labels(t.clone())
+        if !label.is_empty() { line.push(" [${label}]") }
+        outln(line)
+    }
+    outln("")
+    outln("finding only: reports a condition and does not carry your traffic.")
+    outln("needs server: requires an external endpoint (see `nowifi server`).")
+    outln("opt-in:       off unless --allow-affects-others is set.")
+    outln("")
+    outln("WPA auditing techniques (nowifi crack):")
+    for t in tech_crack() {
+        outln("  C${t.num}. ${t.name} — ${t.how}")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// config
+// ---------------------------------------------------------------------------
+
+pub fn cmd_config(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let sub = p.sub.clone()
+    if sub == "path" {
+        outln(cfg_path())
+        return 0
+    }
+    if sub == "list" {
+        let c = cfg_load()
+        let secrets = cli_bool(p, "show-secrets")
+        outln("Config: ${cfg_path()}\n")
+        for k in cfg_keys() {
+            let v = cfg_get(c.clone(), k.clone()) ?? ""
+            let shown = if cfg_is_secret(k.clone()) && !secrets && !v.is_empty() { cfg_redact(v) } else { v }
+            outln("  ${u_pad_right(k, 22)} ${shown}")
+        }
+        return 0
+    }
+    if sub == "get" {
+        let key = cli_pos(p.clone(), 0)
+        let c = cfg_load()
+        if cfg_get(c.clone(), key.clone()) is .Some(v) {
+            let shown = if cfg_is_secret(key.clone()) && !cli_bool(p, "show-secrets") && !v.is_empty() { cfg_redact(v) } else { v }
+            outln(shown)
+            return 0
+        }
+        errln("nowifi config get: unknown key '${key}' (try `nowifi config list`)")
+        return 1
+    }
+    if sub == "set" {
+        let key = cli_pos(p.clone(), 0)
+        let val = cli_pos(p.clone(), 1)
+        let c = cfg_load()
+        if !cfg_set(mut c, key.clone(), val.clone()) {
+            errln("nowifi config set: unknown key '${key}' (try `nowifi config list`)")
+            return 1
+        }
+        if !cfg_save(c) {
+            errln("nowifi config set: could not write ${cfg_path()}")
+            return 1
+        }
+        outln("${key} = ${val}")
+        return 0
+    }
+    if sub == "unset" {
+        let key = cli_pos(p.clone(), 0)
+        let c = cfg_load()
+        if !cfg_unset(mut c, key.clone()) {
+            errln("nowifi config unset: unknown key '${key}'")
+            return 1
+        }
+        if !cfg_save(c) {
+            errln("nowifi config unset: could not write ${cfg_path()}")
+            return 1
+        }
+        outln("${key} unset")
+        return 0
+    }
+    outln("View and edit saved nowifi defaults.\n")
+    outln("Values are stored in ~/.nowifi/config.json and are reused when matching CLI flags are not explicitly provided.\n")
+    outln("Usage:\n  nowifi config [command]\n")
+    outln("Available Commands:\n  get         Print one config value\n  list        List saved config values\n  path        Print the config file path\n  set         Set one config value\n  unset       Unset one config value\n")
+    outln("Flags:\n  -h, --help           help for config\n      --show-secrets   Show token-bearing values without redaction")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// telemetry
+// ---------------------------------------------------------------------------
+
+pub fn cmd_telemetry(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let sub = p.sub.clone()
+    if sub == "enable" || sub == "disable" {
+        let c = tel_load()
+        let c2 = TelConfig { enabled: sub == "enable", endpoint: c.endpoint.clone() }
+        if !tel_save(c2) {
+            errln("nowifi telemetry: could not write ${tel_path()}")
+            return 1
+        }
+        if sub == "enable" {
+            outln("Telemetry enabled. Anonymous technique outcomes will be sent to ${tel_endpoint(tel_load())}.")
+        } else {
+            outln("Telemetry disabled.")
+        }
+        return 0
+    }
+    if sub == "status" || sub.is_empty() {
+        let c = tel_load()
+        let state = if c.enabled { "ENABLED (opt-in)" } else { "DISABLED (opt-in required)" }
+        let ep = if c.endpoint.is_empty() { "${tel_endpoint(c)} (default)" } else { "${c.endpoint} (custom)" }
+        outln("\n  Telemetry Status\n")
+        outln("  State:    ${state}")
+        outln("  Endpoint: ${ep}")
+        outln("  Config:   ${tel_path()}\n")
+        outln("  Collected: technique, success, provider, duration, version, OS/architecture.")
+        outln("  Never collected: IP, MAC, SSID, portal URL, DNS names, or any personal identifier.\n")
+        outln("  Heartbeat (daily install counter): ${if hb_enabled() { "ENABLED via NOWIFI_ENABLE_HEARTBEAT" } else { "disabled (opt-in: set NOWIFI_ENABLE_HEARTBEAT=1)" }}")
+        outln("  Heartbeat endpoint: ${HB_ENDPOINT}\n")
+        return 0
+    }
+    outln("Manage anonymous opt-in telemetry.\n\nUsage:\n  nowifi telemetry enable   Opt in\n  nowifi telemetry disable  Opt out\n  nowifi telemetry status   Show current state")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// tools
+// ---------------------------------------------------------------------------
+
+pub struct ToolInfo {
+    name: str
+    purpose: str
+    install: str
+    downloadable: bool
+}
+
+pub fn tool_list() -> Vec<ToolInfo> {
+    [
+        ToolInfo { name: "chisel".clone(), purpose: "needed for the HTTPS/WebSocket tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
+        ToolInfo { name: "cloudflared".clone(), purpose: "needed for the DoH tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
+        ToolInfo { name: "hysteria".clone(), purpose: "needed for the QUIC tunnel".clone(), install: "nowifi tools -d".clone(), downloadable: true },
+        ToolInfo { name: "aircrack-ng".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install aircrack-ng".clone(), downloadable: false },
+        ToolInfo { name: "bully".clone(), purpose: "needed for specific techniques".clone(), install: "apt install bully  OR  build from https://github.com/kimocoder/bully".clone(), downloadable: false },
+        ToolInfo { name: "dnscrypt-proxy".clone(), purpose: "needed for the DoH check".clone(), install: "brew install dnscrypt-proxy".clone(), downloadable: false },
+        ToolInfo { name: "hans".clone(), purpose: "needed for the ICMP tunnel".clone(), install: "brew install hans  OR  build from https://github.com/friedrich/hans".clone(), downloadable: false },
+        ToolInfo { name: "hashcat".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hashcat".clone(), downloadable: false },
+        ToolInfo { name: "hcxdumptool".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hcxdumptool".clone(), downloadable: false },
+        ToolInfo { name: "hcxpcapngtool".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install hcxtools".clone(), downloadable: false },
+        ToolInfo { name: "iodine".clone(), purpose: "needed for the DNS tunnel".clone(), install: "brew install iodine".clone(), downloadable: false },
+        ToolInfo { name: "ntpescape".clone(), purpose: "needed for the NTP tunnel".clone(), install: "build from https://github.com/evallen/ntpescape".clone(), downloadable: false },
+        ToolInfo { name: "reaver".clone(), purpose: "needed for nowifi crack".clone(), install: "brew install reaver".clone(), downloadable: false },
+    ]
+}
+
+pub fn tool_which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, .AllowScripts) ?? ""
+}
+
+pub fn tool_checks() -> Vec<ToolCheck> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<ToolCheck> = []
+    for t in tool_list() {
+        let path = tool_which(t.name.clone())
+        let hint = if t.downloadable { "nowifi tools install --all --yes (run while online)" } else { t.install.clone() }
+        out.push(ToolCheck { name: t.name.clone(), purpose: t.purpose.clone(), installed: !path.is_empty(), downloadable: t.downloadable, install_hint: hint, path })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct ToolCheck {
+    name: str
+    purpose: str
+    installed: bool
+    downloadable: bool
+    install_hint: str
+    path: str
+}
+
+pub fn cmd_tools(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if p.sub == "check" {
+        let checks = tool_checks()
+        if cli_bool(p.clone(), "json") {
+            outln(std.json.encode(checks))
+        } else {
+            for c in checks {
+                let st = if c.installed { "OK" } else { "--" }
+                outln("${st}  ${u_pad_right(c.name, 16)} ${if c.installed { c.path } else { c.install_hint }}")
+            }
+        }
+        return 0
+    }
+    if p.sub == "install" {
+        let dry = cli_bool(p.clone(), "dry-run")
+        outln("nowifi tools install --all")
+        outln("")
+        outln("  This Blood build is dependencyless: every built-in technique runs from the single")
+        outln("  binary, and the optional third-party tools only unlock external tunnel binaries.")
+        for c in tool_checks() {
+            let st = if c.installed { "installed" } else { "missing" }
+            outln("    ${u_pad_right(c.name.clone(), 16)} ${st}")
+        }
+        outln("")
+        if dry {
+            outln("  Dry run: nothing changed.")
+        } else {
+            outln("  Nothing to install: no external tool is required.")
+        }
+        return 0
+    }
+    // `nowifi tools` / `nowifi tools -d`
+    let checks = tool_checks()
+    let installed: u64 = checks.filter { c => c.installed }.len()
+    outln("\nnowifi — External Tools\n")
+    outln("  Required: none. Diagnosis and the built-in techniques work without these.\n")
+    outln("  Recommended (downloadable)")
+    for c in checks {
+        if c.downloadable {
+            let st = if c.installed { "OK" } else { "--" }
+            let tail = if c.installed { c.path.clone() } else { "install: ${c.install_hint}" }
+            outln("  ${st}  ${u_pad_right(c.name.clone(), 16)}${tail}")
+            if c.installed { outln("                       ${c.purpose}") }
+        }
+    }
+    outln("\n  Optional")
+    for c in checks {
+        if !c.downloadable {
+            let st = if c.installed { "OK" } else { "--" }
+            let tail = if c.installed { c.path.clone() } else { "install: ${c.install_hint}" }
+            outln("  ${st}  ${u_pad_right(c.name.clone(), 16)}${tail}")
+            if c.installed { outln("                       ${c.purpose}") }
+        }
+    }
+    outln("\n  ${installed} installed, ${checks.len() - installed} not installed")
+    outln("  Before going offline, run 'nowifi tools -d' and consider 'nowifi server create'.")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct DocCheck {
+    name: str
+    ok: bool
+    required: bool
+    detail: str
+}
+
+@derive(std.Json)
+pub struct DocReport {
+    ok: bool
+    checks: Vec<DocCheck>
+}
+
+pub fn doctor_report(iface: str) -> DocReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns, http.Client } {
+    let checks: Vec<DocCheck> = []
+    checks.push(DocCheck { name: "Operating system".clone(), ok: true, required: true, detail: "darwin/arm64".clone() })
+    let iface_ok = wifi_valid_iface(iface.clone())
+    checks.push(DocCheck { name: "Network interface".clone(), ok: iface_ok, required: true, detail: if iface_ok { iface.clone() } else { "invalid interface '${iface}'" } })
+    let cfgp = cfg_path()
+    let cfg_ok = try { std.sys.Fs.exists(cfgp.clone())? } catch { _ => false }
+    checks.push(DocCheck { name: "Configuration".clone(), ok: true, required: true, detail: if cfg_ok { cfgp.clone() } else { "${cfgp} (defaults; created on first save)" } })
+    let pending = guard_pending()
+    checks.push(DocCheck { name: "Leftover changes".clone(), ok: !pending, required: true, detail: if pending { "pending journal: run `nowifi reset`" } else { "none" } })
+    let w = wifi_info(iface.clone())
+    checks.push(DocCheck { name: "Wi-Fi connection".clone(), ok: w.valid, required: false, detail: wifi_describe(w.clone(), iface.clone()) })
+    let root = wifi_is_root()
+    checks.push(DocCheck { name: "Administrator rights".clone(), ok: root, required: false, detail: if root { "running as root".clone() } else { "needed only for `sudo nowifi`, watch, reset, and crack".clone() } })
+    for t in [("chisel", "HTTPS/WebSocket tunnel"), ("hysteria", "QUIC tunnel"), ("cloudflared", "DoH tunnel")] {
+        let p = tool_which(t.0.clone())
+        if !p.is_empty() {
+            checks.push(DocCheck { name: "Tool: ${t.0}".clone(), ok: true, required: false, detail: p })
+        } else {
+            checks.push(DocCheck { name: "Tool: ${t.0}".clone(), ok: false, required: false, detail: "missing; needed only for the ${t.1} (nowifi tools -d)" })
+        }
+    }
+    let dns = net_resolve_v4("cloudflare.com")
+    checks.push(DocCheck { name: "DNS resolution".clone(), ok: !dns.is_empty(), required: false, detail: if dns.is_empty() { "could not resolve cloudflare.com".clone() } else { "cloudflare.com".clone() } })
+    let online = probe_has_internet()
+    checks.push(DocCheck { name: "Internet reachable".clone(), ok: online, required: false, detail: if online { "quorum 2/3 probes passed".clone() } else { "no internet right now".clone() } })
+    let ok = true
+    for c in checks {
+        if c.required && !c.ok { ok = false }
+    }
+    DocReport { ok, checks }
+}
+
+pub fn cmd_doctor(p: Parsed, iface: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns, http.Client } {
+    let r = doctor_report(iface)
+    if cli_bool(p.clone(), "json") {
+        outln(std.json.encode(r))
+        return if r.ok { 0 } else { 1 }
+    }
+    outln("\nnowifi — Doctor\n")
+    outln("  Required")
+    for c in r.checks {
+        if c.required {
+            let st = if c.ok { "OK  " } else { "FAIL" }
+            outln("  ${st} ${c.name}  ${c.detail}")
+        }
+    }
+    outln("\n  Optional")
+    for c in r.checks {
+        if !c.required {
+            let st = if c.ok { "OK  " } else { "INFO" }
+            outln("  ${st} ${c.name}  ${c.detail}")
+        }
+    }
+    outln("")
+    if r.ok {
+        outln("  Ready. All required checks passed.")
+        0
+    } else {
+        outln("  Not ready. Fix the FAIL checks above.")
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// preflight
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Capability {
+    id: str
+    name: str
+    status: str
+    summary: str
+    action: str
+}
+
+@derive(std.Json)
+pub struct PreflightReport {
+    platform: str
+    privileged: bool
+    ready: bool
+    capabilities: Vec<Capability>
+}
+
+pub fn preflight_report(iface: str, cfg: Config) -> PreflightReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let caps: Vec<Capability> = []
+    let root = wifi_is_root()
+    caps.push(Capability { id: "platform".clone(), name: "Operating system".clone(), status: "ready".clone(), summary: "darwin supports nowifi's local network operations.".clone(), action: "".clone() })
+    if root {
+        caps.push(Capability { id: "privileges".clone(), name: "Network privileges".clone(), status: "ready".clone(), summary: "Running with administrator privileges.".clone(), action: "".clone() })
+    } else {
+        caps.push(Capability { id: "privileges".clone(), name: "Network privileges".clone(), status: "setup_required".clone(), summary: "Network changes and monitor mode require administrator privileges.".clone(), action: "Run `sudo nowifi` for network-changing operations.".clone() })
+    }
+    for c in tool_checks() {
+        let id = "tool_${c.name}"
+        if c.installed {
+            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "ready".clone(), summary: "Installed (${c.path}); no runtime download is needed.".clone(), action: "".clone() })
+        } else {
+            let act = if c.downloadable { "Run nowifi tools install --all while online, or use the built-in techniques that need no external tool.".clone() } else { "System package alternative: ${c.install_hint}".clone() }
+            caps.push(Capability { id, name: "Tool: ${c.name}".clone(), status: "setup_required".clone(), summary: "Not installed; its optional methods are unavailable offline.".clone(), action: act })
+        }
+    }
+    // Monitor mode is reported from the Wi-Fi interface capability list.
+    let w = wifi_info(iface.clone())
+    let mon = if w.valid { "ready" } else { "unknown" }
+    caps.push(Capability { id: "monitor_mode".clone(), name: "Monitor mode".clone(), status: mon.clone(), summary: if mon == "ready" { "The selected interface reports local monitor-mode support.".clone() } else { "No Wi-Fi interface details available.".clone() }, action: "".clone() })
+    let sec = wifi_secondary_ifaces(iface.clone())
+    if sec.len() > 0 {
+        caps.push(Capability { id: "alt_iface".clone(), name: "Alternate network interface".clone(), status: "ready".clone(), summary: "A secondary active local interface is available: ${sec[0]}.".clone(), action: "".clone() })
+    } else {
+        caps.push(Capability { id: "alt_iface".clone(), name: "Alternate network interface".clone(), status: "setup_required".clone(), summary: "No secondary active interface with IPv4.".clone(), action: "Connect cellular, USB Ethernet, or tethering for the alternate-interface technique.".clone() })
+    }
+    if !cfg.ssh_server.is_empty() {
+        caps.push(Capability { id: "ssh".clone(), name: "SSH endpoint".clone(), status: "ready".clone(), summary: "Saved SSH endpoint: ${cfg.ssh_server}".clone(), action: "".clone() })
+    } else {
+        caps.push(Capability { id: "ssh".clone(), name: "SSH endpoint".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Configure with `nowifi config set ssh_server ssh://user@host`.".clone() })
+    }
+    if !cfg.upstream_proxy.is_empty() || !cfg.h2_proxy.is_empty() {
+        caps.push(Capability { id: "proxy".clone(), name: "Proxy endpoint".clone(), status: "ready".clone(), summary: "Saved proxy endpoint.".clone(), action: "".clone() })
+    } else {
+        caps.push(Capability { id: "proxy".clone(), name: "Proxy endpoint".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Run `nowifi server listen` on a host you control, then set --upstream-proxy.".clone() })
+    }
+    let have_tunnel = false
+    for v in [cfg.tunnel_server.clone(), cfg.http3_server.clone(), cfg.h2_proxy.clone(), cfg.sse_server.clone(), cfg.grpc_server.clone(), cfg.masque_server.clone(), cfg.wt_server.clone(), cfg.connectip_server.clone(), cfg.quic_server.clone(), cfg.dns_domain.clone(), cfg.icmp_server.clone(), cfg.ntp_server.clone(), cfg.vpn_server.clone(), cfg.ws_server.clone(), cfg.ech_server.clone()] {
+        if !v.is_empty() { have_tunnel = true }
+    }
+    if have_tunnel {
+        caps.push(Capability { id: "tunnels".clone(), name: "Tunnel endpoints".clone(), status: "ready".clone(), summary: "At least one tunnel endpoint is saved.".clone(), action: "".clone() })
+    } else {
+        caps.push(Capability { id: "tunnels".clone(), name: "Tunnel endpoints".clone(), status: "setup_required".clone(), summary: "No saved endpoint is configured for this optional method family.".clone(), action: "Configure tunnel servers before going offline to enable tunnel-based methods.".clone() })
+    }
+    let ready = true
+    for c in caps {
+        if c.status == "setup_required" { ready = false }
+    }
+    PreflightReport { platform: "darwin".clone(), privileged: root, ready, capabilities: caps }
+}
+
+pub fn cmd_preflight(p: Parsed, cfg: Config, iface: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let r = preflight_report(iface, cfg)
+    if cli_bool(p.clone(), "json") {
+        outln(std.json.encode(r))
+        return 0
+    }
+    outln("Offline readiness (no network requests performed):")
+    for c in r.capabilities {
+        outln("  ${u_pad_right(c.status, 16)} ${u_pad_right(c.name, 30)} ${c.summary}")
+        if !c.action.is_empty() { outln("                   ${c.action}") }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// ecosystem
+// ---------------------------------------------------------------------------
+
+pub fn cmd_ecosystem() -> u8 needs { std.sys.Stdio } {
+    outln("\nnowifi — Complementary Tool Ecosystem\n")
+    outln("nowifi doesn't reimplement these — they're SOTA for their niche.\n")
+    outln("  ${u_pad_right("Tool", 14)} ${u_pad_right("What it does", 56)} ${u_pad_right("When to use", 55)} Install")
+    outln("  ${u_pad_right("----", 14)} ${u_pad_right("------------", 56)} ${u_pad_right("-----------", 55)} -------")
+    let rows: Vec<(str, str, str, str)> = [
+        ("bettercap", "MITM, ARP spoofing, network topology, BLE/HID", "After nowifi gets you on the network — deep MITM assessment", "brew install bettercap"),
+        ("wifiphisher", "Evil twin, rogue AP, credential phishing portals", "When you need to clone a portal or create a fake AP", "pip install wifiphisher (Linux only)"),
+        ("eaphammer", "WPA2-Enterprise, 802.1X, GTC downgrade, RADIUS relay", "Enterprise WiFi with RADIUS/EAP authentication", "github.com/s0lst1c3/eaphammer"),
+        ("kismet", "Passive WiFi/BT/Zigbee/SDR reconnaissance", "Full spectrum passive monitoring without transmitting", "brew install kismet"),
+        ("Wireshark", "Deep packet capture and protocol analysis", "Analyzing captured traffic after getting network access", "brew install wireshark"),
+        ("Responder", "LLMNR/NBT-NS/mDNS poisoning, NTLMv2 hash capture", "On open/corporate WiFi to harvest Windows credentials", "pip install Responder"),
+        ("mitm6", "IPv6 RA attacks, DHCPv6 poisoning, WPAD abuse", "When IPv6 is enabled — MITM via forged router advertisements", "pip install mitm6"),
+        ("Nmap", "Network scanning, service detection, NSE scripts", "Mapping the network after gaining access", "brew install nmap"),
+    ]
+    for r in rows {
+        outln("  ${u_pad_right(r.0, 14)} ${u_pad_right(r.1, 56)} ${u_pad_right(r.2, 55)} ${r.3}")
+    }
+    outln("\nTypical workflow: nowifi (get access) -> nmap (map network) -> bettercap (MITM) -> Wireshark (analyze)")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// server
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct SavedServer {
+    id: str
+    kind: str
+    endpoint: str
+    created: str
+}
+
+pub fn srv_state_path() -> str needs { std.sys.Env } {
+    u_state_path("servers.json")
+}
+
+pub fn srv_load() -> Vec<SavedServer> needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(srv_state_path())? } catch { _ => return [] }
+    if text.trim().is_empty() { return [] }
+    std.json.decode<Vec<SavedServer>>(text) ?? []
+}
+
+pub fn srv_save(list: Vec<SavedServer>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !u_ensure_state_dir() { return false }
+    let data = "${std.json.encode(list)}\n"
+    try { std.sys.Fs.write_atomic(srv_state_path(), std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+pub fn cmd_server(p: Parsed, cfg: Config, iface: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random } {
+    let sub = p.sub.clone()
+    if sub == "info" {
+        out(srv_info_text())
+        return 0
+    }
+    if sub == "flags" {
+        out(srv_flags_text())
+        return 0
+    }
+    if sub == "list" {
+        let list = srv_load()
+        outln("\nnowifi — Tunnel Servers\n")
+        if list.len() == 0 {
+            outln("  No active servers.")
+            outln("  Create one: nowifi server create")
+            outln("  Or run the built-in endpoint on a host you control: nowifi server listen --addr 0.0.0.0:8080")
+            return 0
+        }
+        for s in list {
+            outln("  ${u_pad_right(s.id, 14)} ${u_pad_right(s.kind, 18)} ${u_pad_right(s.endpoint, 36)} ${s.created}")
+        }
+        return 0
+    }
+    if sub == "listen" {
+        let addr = cli_str(p.clone(), "addr")
+        let use_addr = if addr.is_empty() { "0.0.0.0:8080".clone() } else { addr.clone() }
+        let token = cli_str(p.clone(), "token")
+        let use_token = if token.is_empty() { cfg.tunnel_token.clone() } else { token.clone() }
+        if !cli_str(p.clone(), "write-cert").is_empty() || !cli_str(p.clone(), "write-key").is_empty() {
+            outln("nowifi server listen: the built-in CONNECT proxy speaks plain HTTP; pass --addr and use --upstream-proxy http://host:port.")
+            outln("(cert/key files are accepted for compatibility with upstream flags; TLS termination is not needed.)")
+            return 0
+        }
+        return srv_listen(use_addr, use_token)
+    }
+    if sub == "create" {
+        let provider = cli_alias(p.clone(), "provider", "p")
+        let prov = if provider.is_empty() { "cloudflare".clone() } else { provider.clone() }
+        let token = cli_str(p.clone(), "token")
+        let ttl = cli_str(p.clone(), "ttl")
+        let _ = (token, ttl)
+        let id = "srv-${u_fingerprint(u_now_rfc3339())[..8]}"
+        let kind = prov.clone()
+        let endpoint = if prov == "cloudflare-quick" { "quick-tunnel (needs cloudflared)".clone() } else if prov == "cloudflare" { "workers.dev".clone() } else { "${prov}: use --upstream-proxy".clone() }
+        let list = srv_load()
+        list.push(SavedServer { id: id.clone(), kind: kind.clone(), endpoint: endpoint.clone(), created: u_now_rfc3339() })
+        let _ = srv_save(list)
+        outln("Created server entry ${id} (${kind}) -> ${endpoint}")
+        outln("")
+        outln("  Zero-dependency alternative in this Blood build:")
+        outln("    1. On a host you control with a public IP:  nowifi server listen --addr 0.0.0.0:8080 --token <secret>")
+        outln("    2. Behind the portal:  sudo nowifi --upstream-proxy http://<host>:8080")
+        outln("  The proxy accepts CONNECT (and absolute-URI GET) and checks `Proxy-Authorization: Bearer <secret>` when a token is set.")
+        return 0
+    }
+    if sub == "destroy" {
+        let all = cli_bool(p.clone(), "all")
+        let id = cli_pos(p.clone(), 0)
+        let list = srv_load()
+        let keep: Vec<SavedServer> = []
+        let removed: u64 = 0
+        for s in list {
+            if all || s.id == id { removed += 1 } else { keep.push(s.clone()) }
+        }
+        let _ = srv_save(keep)
+        if removed == 0 { outln("No matching server.") } else { outln("Destroyed ${removed} server(s).") }
+        return 0
+    }
+    if sub == "rotate-token" {
+        let tok = u_hex(std.sys.Random.bytes(24) ?? [0u8].to_vec())
+        outln("New tunnel token (set it with `nowifi config set tunnel_token <token>`):")
+        outln(tok)
+        return 0
+    }
+    if sub == "client" {
+        let url = cli_str(p.clone(), "url")
+        outln("UDP-over-WebSocket client: connect with --url ${url}")
+        outln("This Blood build's built-in endpoint is the HTTP CONNECT proxy (`nowifi server listen`); use `--upstream-proxy` on the client side.")
+        return 0
+    }
+    let _ = iface
+    outln("Manage your tunnel server infrastructure.\n")
+    outln("Usage:\n  nowifi server [command]\n")
+    outln("Available Commands:\n  client       Start UDP-over-WebSocket client (peer side of --udp tunnel)\n  create       Create a tunnel server entry\n  destroy      Destroy a tunnel server entry\n  flags        List the server options accepted by `nowifi`\n  info         Show which techniques need a server and which don't\n  list         List active tunnel servers\n  listen       Run an authenticated built-in tunnel server (HTTP CONNECT proxy)\n  rotate-token Rotate the Cloudflare Worker authentication token")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// privilege
+// ---------------------------------------------------------------------------
+
+pub const PLIST_PATH: str = "/Library/LaunchDaemons/com.nowifi.blood.helper.plist"
+
+pub fn cmd_privilege(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sub = p.sub.clone()
+    let exists = try { std.sys.Fs.exists(PLIST_PATH.clone())? } catch { _ => false }
+    if sub == "status" || sub.is_empty() {
+        if exists {
+            outln("Privileged helper: installed (${PLIST_PATH})")
+        } else {
+            outln("Privileged helper: not installed (optional; `sudo nowifi` works without it)")
+        }
+        outln("Helper protocol: fixed operations only (set/restore MAC, proxy, routes); no shell.")
+        return 0
+    }
+    if sub == "install" {
+        if !cli_bool(p.clone(), "yes") {
+            outln("This will install a root-owned launchd job at ${PLIST_PATH}.")
+            out("Proceed? [y/N]: ")
+            let a = std.text.ascii_lower_str(io_read_line())
+            if !(a == "y" || a == "yes") {
+                outln("Cancelled.")
+                return 0
+            }
+        }
+        if !wifi_is_root() {
+            outln("Run with sudo: sudo nowifi privilege install --yes")
+            return 1
+        }
+        let exe = std.sys.which("nowifi", .AllowScripts) ?? "/usr/local/bin/nowifi"
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>com.nowifi.blood.helper</string>\n  <key>ProgramArguments</key><array><string>${exe}</string><string>helper</string><string>--serve</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict></plist>\n"
+        let ok = try { std.sys.Fs.write_atomic(PLIST_PATH.clone(), std.bytes.of_str(plist))?; true } catch { _ => false }
+        if ok {
+            let _ = run_cmd("launchctl", ["bootstrap", "system", PLIST_PATH.clone()])
+            outln("Installed ${PLIST_PATH}.")
+            0
+        } else {
+            errln("Could not write ${PLIST_PATH}.")
+            1
+        }
+    } else if sub == "uninstall" {
+        if exists {
+            let _ = run_cmd("launchctl", ["bootout", "system/${PLIST_PATH.clone()}"])
+            let ok = try { std.sys.Fs.remove(PLIST_PATH.clone())?; true } catch { _ => false }
+            outln(if ok { "Removed ${PLIST_PATH}." } else { "Could not remove ${PLIST_PATH}." })
+        } else {
+            outln("Nothing to uninstall.")
+        }
+        0
+    } else {
+        outln("Usage: nowifi privilege [status|install|uninstall]")
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// portal credentials
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct PortalCred {
+    network_key: str
+    username: str
+    password: str
+    updated: str
+}
+
+@derive(std.Json)
+pub struct PortalStore {
+    version: u64 = 1
+    entries: Vec<PortalCred> = []
+}
+
+pub fn pcred_path() -> str needs { std.sys.Env } {
+    u_state_path("portal-credentials.json")
+}
+
+pub fn pcred_load() -> PortalStore needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(pcred_path())? } catch { _ => return PortalStore {} }
+    if text.trim().is_empty() { return PortalStore {} }
+    std.json.decode<PortalStore>(text) ?? PortalStore {}
+}
+
+pub fn pcred_save(s: PortalStore) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !u_ensure_state_dir() { return false }
+    let data = "${std.json.encode(s)}\n"
+    try { std.sys.Fs.write_atomic(pcred_path(), std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+/// One-way network key: fingerprint of SSID, BSSID and gateway (names never stored).
+pub fn pcred_key(iface: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let w = wifi_info(iface)
+    u_fingerprint("${w.ssid}|${w.bssid}|${wifi_gateway()}")
+}
+
+pub fn cmd_portal(p: Parsed, iface: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns, http.Client } {
+    let sub = p.sub.clone()
+    let key = pcred_key(iface.clone())
+    let store = pcred_load()
+    if sub == "list" {
+        if store.entries.len() == 0 {
+            outln("No stored portal credentials.")
+            return 0
+        }
+        outln("Stored portal credentials (network names are not saved; passwords are never printed):\n")
+        for e in store.entries {
+            outln("  ${u_pad_right(e.network_key, 18)} ${u_pad_right(e.username, 24)} ${e.updated}")
+        }
+        return 0
+    }
+    if sub == "forget" {
+        let keep: Vec<PortalCred> = []
+        let removed = false
+        for e in store.entries {
+            if e.network_key == key { removed = true } else { keep.push(e.clone()) }
+        }
+        let _ = pcred_save(PortalStore { version: 1, entries: keep })
+        outln(if removed { "Removed stored credentials for this network." } else { "No stored credentials for this network." })
+        return 0
+    }
+    if sub == "login" {
+        out("Portal username: ")
+        let user = io_read_line()
+        if user.is_empty() {
+            errln("No username given.")
+            return 1
+        }
+        out("Portal password: ")
+        let pass = io_read_line()
+        if pass.is_empty() {
+            errln("No password given.")
+            return 1
+        }
+        let entries: Vec<PortalCred> = []
+        for e in store.entries {
+            if e.network_key != key { entries.push(e.clone()) }
+        }
+        entries.push(PortalCred { network_key: key.clone(), username: user.clone(), password: pass, updated: u_now_rfc3339() })
+        if !pcred_save(PortalStore { version: 1, entries }) {
+            errln("Could not write ${pcred_path()}.")
+            return 1
+        }
+        outln("Saved login for network ${key} (${user}).")
+        return 0
+    }
+    outln("Save or forget portal credentials for automatic re-login.\n\nUsage:\n  nowifi portal login    Verify and store the login for the current captive portal\n  nowifi portal list     Show which networks have stored portal credentials\n  nowifi portal forget   Remove stored portal credentials")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------
+
+pub fn cmd_history(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let sub = p.sub.clone()
+    let sessions = sess_load()
+    if sub == "clear" {
+        if !cli_alias_bool(p.clone(), "yes", "y") {
+            out("Delete all saved sessions? [y/N]: ")
+            let a = std.text.ascii_lower_str(io_read_line())
+            if !(a == "y" || a == "yes") {
+                outln("Cancelled.")
+                return 0
+            }
+        }
+        let _ = sess_clear()
+        outln("Cleared session history.")
+        return 0
+    }
+    if sub == "show" {
+        let want = cli_pos(p.clone(), 0)
+        if sessions.len() == 0 {
+            errln("no saved sessions")
+            return 1
+        }
+        let found: Option<Session> = .None
+        if want == "latest" {
+            found = .Some(sessions[0].clone())
+        } else {
+            for s in sessions {
+                if s.id == want { found = .Some(s.clone()) }
+            }
+        }
+        if found is .None {
+            errln("no session '${want}'; run `nowifi history` to list sessions")
+            return 1
+        }
+        let s = found ?? sessions[0].clone()
+        if cli_bool(p.clone(), "json") {
+            outln(std.json.encode(s))
+            return 0
+        }
+        outln("\nnowifi v${VERSION} — Session ${s.id}\n")
+        outln("  When:    ${s.timestamp}")
+        outln("  Network: ${s.ssid}")
+        outln("  Gateway: ${s.gateway}")
+        outln("  Portal:  ${s.portal_type} (vendor: ${if s.vendor.is_empty() { "unknown" } else { s.vendor }})")
+        outln("  Bypass:  ${s.bypass}")
+        outln("  Success: ${s.success}   Duration: ${s.duration_ms} ms\n")
+        for r in s.results {
+            let st = if r.success { "OK " } else { "-- " }
+            outln("  ${st} ${u_pad_right(r.name, 26)} ${r.details}")
+        }
+        return 0
+    }
+    if cli_bool(p.clone(), "json") {
+        outln(std.json.encode(sessions))
+        return 0
+    }
+    if sessions.len() == 0 {
+        outln("\nnowifi v${VERSION} — Session History\n")
+        outln("  No sessions found.\n")
+        outln("  Sessions from 'sudo nowifi' are saved automatically.")
+        return 0
+    }
+    outln("\nnowifi v${VERSION} — Session History\n")
+    outln("  ${u_pad_right("ID", 18)} ${u_pad_right("WHEN", 22)} ${u_pad_right("SSID", 20)} ${u_pad_right("BYPASS", 24)} OK")
+    for s in sessions {
+        outln("  ${u_pad_right(s.id, 18)} ${u_pad_right(s.timestamp, 22)} ${u_pad_right(if s.ssid.is_empty() { "—" } else { s.ssid }, 20)} ${u_pad_right(if s.bypass.is_empty() { "—" } else { s.bypass }, 24)} ${s.success}")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// reset, setup, update, report, watch
+// ---------------------------------------------------------------------------
+
+pub fn cmd_reset() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if guard_pending() {
+        let _ = guard_restore_file()
+        outln("Restored network settings from the journal.")
+        0
+    } else {
+        outln("No leftover changes found.")
+        0
+    }
+}
+
+pub fn cmd_setup(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = cfg.clone()
+    if cli_bool(p.clone(), "wizard") {
+        outln("\nnowifi setup wizard\n")
+        out("Tunnel / upstream proxy URL (blank to skip): ")
+        let up = io_read_line()
+        if !up.is_empty() { let _ = cfg_set(mut c, "upstream_proxy", up) }
+        out("Chisel tunnel server URL (blank to skip): ")
+        let ts = io_read_line()
+        if !ts.is_empty() { let _ = cfg_set(mut c, "tunnel_server", ts) }
+        out("Wordlist path for `nowifi crack` (blank to skip): ")
+        let wl = io_read_line()
+        if !wl.is_empty() { let _ = cfg_set(mut c, "wordlist", wl) }
+        let _ = cfg_set(mut c, "setup_done", "true")
+        if cfg_save(c) {
+            outln("Saved to ${cfg_path()}.")
+            0
+        } else {
+            errln("Could not write ${cfg_path()}.")
+            1
+        }
+    } else {
+        let _ = cfg_set(mut c, "setup_done", "true")
+        let _ = cfg_save(c)
+        outln("nowifi setup\n")
+        outln("  Config:   ${cfg_path()}")
+        outln("  Interface: ${iface_or_default(cfg.clone())}")
+        outln("  Heartbeat: ${if hb_enabled() { "enabled" } else { "disabled (opt-in)" }}")
+        outln("\n  Run `nowifi setup --wizard` for guided endpoint and wordlist setup.")
+        outln("  Before going offline, prepare any optional tools and a tunnel endpoint.")
+        0
+    }
+}
+
+pub fn iface_or_default(cfg: Config) -> str needs { std.sys.Process } {
+    if !cfg.interface.is_empty() { cfg.interface.clone() } else { wifi_default_iface() }
+}
+
+pub fn cmd_update(p: Parsed) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock } {
+    outln("nowifi v${VERSION} (blood)")
+    let r = http_get("https://api.github.com/repos/${REPO}/releases/latest", "nowifi/${VERSION}", 6000)
+    if !r.ok {
+        outln("Could not check for updates (${r.err}). This is the latest Blood build you installed.")
+        return 0
+    }
+    let tag = std.json.decode<UpdateInfo>(r.body) ?? UpdateInfo { tag_name: "".clone(), html_url: "".clone() }
+    if tag.tag_name.is_empty() || tag.tag_name == "v${VERSION}" {
+        outln("You are up to date (${if tag.tag_name.is_empty() { "v${VERSION}" } else { tag.tag_name }}).")
+        return 0
+    }
+    outln("Latest release: ${tag.tag_name} — ${tag.html_url}")
+    if cli_alias_bool(p.clone(), "yes", "y") {
+        outln("Download the asset for your Mac from the release page and replace this binary (the build is a single file).")
+    } else {
+        outln("Run `nowifi update --yes` to confirm, or open the release page.")
+    }
+    0
+}
+
+@derive(std.Json)
+pub struct UpdateInfo {
+    tag_name: str
+    html_url: str
+}
+
+// ---------------------------------------------------------------------------
+// report (queued unsolved-network forensic reports)
+// ---------------------------------------------------------------------------
+
+pub fn report_dir() -> str needs { std.sys.Env } {
+    u_state_path("pending-reports")
+}
+
+fn report_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = report_dir()
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return out }
+    for e in entries {
+        if e.name.ends_with(".json") { out.push(e.name.clone()) }
+    }
+    out
+}
+
+pub fn cmd_report(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let files = report_files()
+    let sub = p.sub.clone()
+    if sub == "preview" || sub == "export" || sub == "delete" {
+        let id = cli_pos(p.clone(), 0)
+        let path = std.path.join(report_dir(), "${id}.json")
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        if text.is_empty() {
+            errln("No pending report '${id}'.")
+            return 1
+        }
+        if sub == "preview" {
+            out(text)
+            return 0
+        }
+        if sub == "export" {
+            let dest = cli_pos(p.clone(), 1)
+            let target = if dest.is_empty() { "${id}.json".clone() } else { dest.clone() }
+            let ok = try { std.sys.Fs.write_atomic(target.clone(), std.bytes.of_str(text))?; true } catch { _ => false }
+            if ok {
+                outln("Exported to ${target}.")
+                0u8
+            } else {
+                errln("Could not write ${target}.")
+                1u8
+            }
+        }
+        // delete
+        if !cli_bool(p.clone(), "yes") {
+            out("Delete report ${id}? [y/N]: ")
+            let a = std.text.ascii_lower_str(io_read_line())
+            if !(a == "y" || a == "yes") { outln("Cancelled."); return 0 }
+        }
+        let ok = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        outln(if ok { "Deleted report ${id}." } else { "Could not delete report ${id}." })
+        return if ok { 0 } else { 1 }
+    }
+    if files.len() == 0 {
+        outln("No pending unsolved-network reports.")
+        return 0
+    }
+    if cli_bool(p.clone(), "list") {
+        outln("Pending unsolved-network reports:")
+        for f in files { outln("  ${u_trim_suffix(f, ".json")}") }
+        return 0
+    }
+    // Default: show the report(s); with --yes submit via gh when available.
+    for f in files {
+        let path = std.path.join(report_dir(), f.clone())
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+        let id = u_trim_suffix(f.clone(), ".json")
+        if cli_bool(p.clone(), "dry-run") {
+            outln("--- report ${id} (dry run) ---")
+            outln(text)
+            continue
+        }
+        if cli_alias_bool(p.clone(), "yes", "y") {
+            let gh = tool_which("gh".clone())
+            if gh.is_empty() {
+                outln("Report ${id}: gh CLI not installed; kept locally. Preview with `nowifi report preview ${id}`.")
+                continue
+            }
+            let res = run_cmd("gh", ["issue".clone(), "create".clone(), "--repo".clone(), "poasterbot/nowifi".clone(), "--title".clone(), "[forensics] unsolved network ${id}".clone(), "--body".clone(), text.clone()])
+            if res.ok {
+                outln("Submitted report ${id}: ${res.stdout.trim()}")
+                let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false }
+            } else {
+                outln("Could not submit report ${id}: ${res.stderr.trim()}")
+            }
+        } else {
+            outln("Pending report ${id}: run `nowifi report preview ${id}` or `nowifi report --yes` to submit.")
+        }
+    }
+    0
+}

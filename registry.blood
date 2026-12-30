@@ -1,0 +1,145 @@
+// Technique registry: the 39 portal-bypass techniques and 8 WPA-audit
+// techniques nowifi reports. Kept in one table so every command that lists,
+// filters or ranks techniques reads the same metadata.
+namespace nowifi
+
+@derive(std.Json)
+pub struct Tech {
+    num: u64
+    id: str
+    name: str
+    requires_server: bool
+    finding_only: bool
+    opt_in: bool
+    severity: str
+    how: str
+}
+
+/// All 39 portal-bypass techniques, in execution order.
+pub fn tech_portal() -> Vec<Tech> {
+    [
+        Tech { num: 1, id: "ipv6_bypass", name: "IPv6 bypass", requires_server: false, finding_only: true, opt_in: false, severity: "critical", how: "Portal only filters IPv4; IPv6 passes unfiltered" },
+        Tech { num: 2, id: "chisel_tunnel", name: "HTTPS tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "Chisel WebSocket tunnel through HTTPS to your server" },
+        Tech { num: 3, id: "cna_useragent_spoof", name: "CNA UA spoof", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Portal auto-approves Apple CNA/Wispr User-Agent requests" },
+        Tech { num: 4, id: "js_only_bypass", name: "JS-only bypass", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Portal enforces auth only in JavaScript, not server-side" },
+        Tech { num: 5, id: "http_connect_abuse", name: "HTTP CONNECT", requires_server: false, finding_only: true, opt_in: false, severity: "high", how: "Tunnel through the portal's transparent proxy via CONNECT" },
+        Tech { num: 6, id: "mac_clone_idle", name: "MAC clone idle", requires_server: false, finding_only: false, opt_in: true, severity: "critical", how: "Clone an inactive authenticated device's MAC address" },
+        Tech { num: 7, id: "mac_clone", name: "MAC clone any", requires_server: false, finding_only: false, opt_in: true, severity: "critical", how: "Clone any authenticated device's MAC from ARP table" },
+        Tech { num: 8, id: "dns_tunnel", name: "DNS tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "IP-over-DNS via iodine (50-500 Kbps)" },
+        Tech { num: 9, id: "icmp_tunnel", name: "ICMP tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "IP-over-ping via hans (100-300 Kbps)" },
+        Tech { num: 10, id: "vpn_port_53", name: "VPN port 53", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "WireGuard/OpenVPN on DNS port, usually allowed" },
+        Tech { num: 11, id: "whitelist_domain", name: "Whitelist", requires_server: true, finding_only: true, opt_in: false, severity: "medium", how: "Tunnel via whitelisted CDN domain" },
+        Tech { num: 12, id: "session_cookie_replay", name: "Session cookie", requires_server: false, finding_only: true, opt_in: true, severity: "high", how: "Sniff and replay portal auth cookies (HTTP portals)" },
+        Tech { num: 13, id: "portal_default_creds", name: "Portal creds", requires_server: false, finding_only: true, opt_in: true, severity: "critical", how: "Try default admin passwords on portal management" },
+        Tech { num: 14, id: "mac_rotate", name: "MAC rotate", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Fresh random MAC for new session/quota/time limit" },
+        Tech { num: 15, id: "dhcp_rotate", name: "DHCP rotate", requires_server: false, finding_only: false, opt_in: false, severity: "medium", how: "New IP via DHCP release/renew cycle" },
+        Tech { num: 16, id: "quic_tunnel", name: "QUIC tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "Hysteria2 over UDP/443 (looks like HTTP/3 to DPI)" },
+        Tech { num: 17, id: "cf_workers_proxy", name: "CF Workers", requires_server: true, finding_only: true, opt_in: false, severity: "critical", how: "Serverless proxy via Cloudflare Workers (no server needed)" },
+        Tech { num: 18, id: "ntp_tunnel", name: "NTP tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "Data encoded in NTP extension fields on UDP/123" },
+        Tech { num: 19, id: "doh_tunnel", name: "DoH tunnel", requires_server: true, finding_only: true, opt_in: false, severity: "high", how: "DNS-over-HTTPS to Cloudflare/Google (whitelisted endpoints)" },
+        Tech { num: 20, id: "capport_session_extend", name: "CAPPORT extend", requires_server: false, finding_only: true, opt_in: false, severity: "medium", how: "RFC 8908 captive-portal API -- surfaces session state and user-portal URL" },
+        Tech { num: 21, id: "doq_tunnel", name: "DoQ tunnel", requires_server: true, finding_only: true, opt_in: false, severity: "high", how: "DNS-over-QUIC (RFC 9250) to public resolver, bypasses DNS interception" },
+        Tech { num: 22, id: "http3_tunnel", name: "HTTP/3 tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "Pure QUIC tunnel with ALPN h3 on UDP/443, SOCKS5 wrapper" },
+        Tech { num: 23, id: "dhcp_route_bypass", name: "DHCP route", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "CVE-2024-3661 TunnelVision -- honor DHCP-advertised static routes (serverless)" },
+        Tech { num: 24, id: "ech_fronting", name: "ECH fronting", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "TLS 1.3 Encrypted Client Hello (RFC 9147) cloaks the real SNI behind a CDN cover name" },
+        Tech { num: 25, id: "wg_over_websocket", name: "WG/WS tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "WireGuard/tunnel payloads in WS binary frames on TCP/443" },
+        Tech { num: 26, id: "secondary_iface_bypass", name: "Alt iface", requires_server: false, finding_only: true, opt_in: false, severity: "critical", how: "Use cellular/USB-Ethernet/Bluetooth-PAN to exit the carrier" },
+        Tech { num: 27, id: "masque_tunnel", name: "MASQUE tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "HTTP/3 Extended CONNECT (RFC 9220/9298) -- identical to Apple Private Relay" },
+        Tech { num: 28, id: "webtransport_tunnel", name: "WebTransport", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "RFC 9220 WebTransport over HTTP/3 -- looks like Google Meet/Zoom to DPI" },
+        Tech { num: 29, id: "h2_connect_tunnel", name: "H2 CONNECT", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "HTTP/2 binary-framed CONNECT -- looks like gRPC/Cloud API to DPI" },
+        Tech { num: 30, id: "sse_tunnel", name: "SSE tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "Server-Sent Events downlink + HTTP POST uplink -- looks like a news feed" },
+        Tech { num: 31, id: "grpc_tunnel", name: "gRPC tunnel", requires_server: true, finding_only: false, opt_in: false, severity: "high", how: "HTTP/2 + application/grpc framing -- looks like Kubernetes/microservice traffic" },
+        Tech { num: 32, id: "connect_ip_tunnel", name: "CONNECT-IP", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "RFC 9484 full IP tunnel via QUIC datagrams -- identical to Apple Private Relay" },
+        Tech { num: 33, id: "warp_tunnel", name: "WARP tunnel", requires_server: false, finding_only: false, opt_in: false, severity: "critical", how: "Zero-config -- auto-registers free WARP device, tunnels via HTTP/2 CONNECT" },
+        Tech { num: 34, id: "portal_relay", name: "Portal relay", requires_server: false, finding_only: false, opt_in: false, severity: "critical", how: "Zero-config -- tunnels through portal-whitelisted domains via HTTP/2 CONNECT" },
+        Tech { num: 35, id: "turn_relay", name: "TURN relay", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Zero-config -- relays through public WebRTC TURN servers on TCP/443" },
+        Tech { num: 36, id: "auto_portal_login", name: "Auto portal completion", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Consent-gated free terms/trial completion with fresh tokens" },
+        Tech { num: 37, id: "additive_session_share", name: "Additive session share", requires_server: false, finding_only: false, opt_in: false, severity: "critical", how: "Linux OPNsense roaming module adds your unique IP without cloning the victim IP" },
+        Tech { num: 38, id: "ssh_dynamic_forward", name: "SSH dynamic forwarding", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "SSH direct-tcpip to local SOCKS5 using keys/agent and strict known_hosts verification" },
+        Tech { num: 39, id: "upstream_proxy", name: "Upstream proxy", requires_server: true, finding_only: false, opt_in: false, severity: "critical", how: "HTTP CONNECT, verified HTTPS CONNECT, and SOCKS5 forwarding with optional authentication" },
+    ]
+}
+
+/// The 4 WPA capture techniques and 4 smart-cracking strategies.
+pub fn tech_crack() -> Vec<Tech> {
+    [
+        Tech { num: 1, id: "pmkid_capture", name: "PMKID capture", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Extract PMKID from AP's first message -- no clients needed (~60% of APs)" },
+        Tech { num: 2, id: "wps_pixie_dust", name: "WPS Pixie-Dust", requires_server: false, finding_only: false, opt_in: true, severity: "high", how: "Exploit weak RNG in WPS (~30% of WPS-enabled APs, 5-30s)" },
+        Tech { num: 3, id: "handshake_capture", name: "Handshake capture + hashcat", requires_server: false, finding_only: false, opt_in: true, severity: "high", how: "Deauth a client, capture 4-way handshake, GPU crack" },
+        Tech { num: 4, id: "wps_pin_bruteforce", name: "WPS PIN brute force", requires_server: false, finding_only: false, opt_in: true, severity: "medium", how: "Brute force 11,000 PIN combinations (2-10 hours, last resort)" },
+        Tech { num: 5, id: "smart_common_passwords", name: "Smart common passwords", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "Curated ~10,000 common passwords embedded in the binary (no wordlist needed)" },
+        Tech { num: 6, id: "numeric_mask", name: "Numeric mask attack", requires_server: false, finding_only: false, opt_in: false, severity: "medium", how: "8-digit patterns common in ISP-issued routers" },
+        Tech { num: 7, id: "word_number_rules", name: "Word+number rules", requires_server: false, finding_only: false, opt_in: false, severity: "medium", how: "Hashcat rules combining dictionary words with numbers" },
+        Tech { num: 8, id: "online_bruteforce", name: "Online brute force", requires_server: false, finding_only: false, opt_in: true, severity: "low", how: "wpa_supplicant PSK attempts (no monitor mode needed)" },
+    ]
+}
+
+/// The bracket labels shown next to a technique, e.g. "finding only, needs server".
+pub fn tech_labels(t: Tech) -> str {
+    let out = ""
+    if t.finding_only {
+        out.push("finding only")
+    }
+    if t.requires_server {
+        if !out.is_empty() { out.push(", ") }
+        out.push("needs server")
+    }
+    if t.opt_in {
+        if !out.is_empty() { out.push(", ") }
+        out.push("opt-in")
+    }
+    out
+}
+
+/// Look up one portal technique by its stable id.
+pub fn tech_find(id: str) -> Option<Tech> {
+    for t in tech_portal() {
+        if t.id == id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// Number of portal-bypass techniques.
+pub fn tech_portal_count() -> u64 {
+    tech_portal().len()
+}
+
+/// Number of WPA-audit techniques.
+pub fn tech_crack_count() -> u64 {
+    tech_crack().len()
+}
+
+test "registry has 39 portal and 8 crack techniques" {
+    assert tech_portal_count() == 39
+    assert tech_crack_count() == 8
+}
+
+test "technique numbers are sequential and ids unique" {
+    let seen = Map.new<str, bool>()
+    let i: u64 = 0
+    for t in tech_portal() {
+        i += 1
+        assert t.num == i
+        assert !seen.contains(t.id)
+        seen.insert(t.id.clone(), true)
+    }
+    assert i == 39
+}
+
+test "labels combine flags in canonical order" {
+    let t = Tech { num: 11, id: "whitelist_domain", name: "Whitelist", requires_server: true, finding_only: true, opt_in: false, severity: "medium", how: "" }
+    assert tech_labels(t) == "finding only, needs server"
+    let u = Tech { num: 12, id: "x", name: "X", requires_server: false, finding_only: true, opt_in: true, severity: "high", how: "" }
+    assert tech_labels(u) == "finding only, opt-in"
+    let v = Tech { num: 3, id: "y", name: "Y", requires_server: false, finding_only: false, opt_in: false, severity: "high", how: "" }
+    assert tech_labels(v) == ""
+}
+
+test "lookup by id finds techniques" {
+    let t = tech_find("cna_useragent_spoof") ?? Tech { num: 0, id: "", name: "", requires_server: false, finding_only: false, opt_in: false, severity: "", how: "" }
+    assert t.num == 3
+    assert t.name == "CNA UA spoof"
+    assert tech_find("nope") is .None
+}

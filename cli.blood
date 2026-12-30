@@ -1,0 +1,177 @@
+// Command-line parsing: flags, values, positionals. Hand-rolled so every
+// command and flag of nowifi keeps its exact spelling.
+namespace nowifi
+
+pub struct Parsed {
+    cmd: str
+    sub: str
+    flags: Map<str, str>
+    pos: Vec<str>
+}
+
+/// Long flags that consume the next token as their value.
+pub fn cli_value_flags() -> Vec<str> {
+    [
+        "interface", "tunnel-server", "dns-domain", "icmp-server", "cf-workers", "quic-server",
+        "ntp-server", "vpn-server", "http3-server", "doq-server", "ws-server", "masque-server",
+        "wt-server", "h2-proxy", "sse-server", "grpc-server", "connectip-server", "ech-server",
+        "ech-config-list", "tunnel-token", "tunnel-cert-pin", "ssh-server", "upstream-proxy",
+        "output", "format", "timeout", "target", "wordlist", "port", "interval", "addr", "mode",
+        "hostname", "cert", "key", "provider", "token", "ttl", "udp-local", "url", "baseline-file",
+        "portal-base", "offline-bundle", "password-file", "name",
+    ]
+}
+
+/// Parse argv (without the program name). `short_values` lists one-letter
+/// short flags that take a value (e.g. "it").
+pub fn cli_parse(args: Vec<str>, short_values: str) -> Parsed {
+    let p = Parsed { cmd: "", sub: "", flags: Map.new<str, str>(), pos: [] }
+    let values = cli_value_flags()
+    let i: u64 = 0
+    let only_pos = false
+    while i < args.len() {
+        let tok = args[i].clone()
+        if only_pos {
+            p.pos.push(tok)
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            only_pos = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") && tok.len() > 2 {
+            let body = tok[2..].clone()
+            let eq = u_find(body, "=")
+            if eq != U_MAX {
+                let name = body[..eq].clone()
+                let val = body[eq + 1..].clone()
+                p.flags.insert(name, val)
+            } else if values.contains(body) && i + 1 < args.len() {
+                p.flags.insert(body.clone(), args[i + 1].clone())
+                i += 1
+            } else {
+                p.flags.insert(body, "true")
+            }
+            i += 1
+            continue
+        }
+        if tok.starts_with("-") && tok.len() == 2 && tok != "-" {
+            let c = tok[1..2].clone()
+            if short_values.contains(c) && i + 1 < args.len() {
+                p.flags.insert(c, args[i + 1].clone())
+                i += 1
+            } else {
+                p.flags.insert(c, "true")
+            }
+            i += 1
+            continue
+        }
+        if p.cmd.is_empty() {
+            p.cmd = tok
+        } else if p.sub.is_empty() {
+            p.sub = tok
+        } else {
+            p.pos.push(tok)
+        }
+        i += 1
+    }
+    p
+}
+
+/// Read one line from stdin (up to newline or EOF); "" on EOF.
+pub fn io_read_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0 }
+        if n == 0 { break }
+        let s = std.text.from_utf8_lossy(buf.view_of())
+        if s.contains("\n") { break }
+    }
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    let out = ""
+    out.push(s.trim())
+    out
+}
+
+/// True when a long flag is present.
+pub fn cli_has(p: Parsed, name: str) -> bool {
+    p.flags.contains(name)
+}
+
+/// True when a long flag is present and truthy.
+pub fn cli_bool(p: Parsed, name: str) -> bool {
+    if !p.flags.contains(name) { return false }
+    u_bool(p.flags.get(name) ?? "true")
+}
+
+/// Value of a long flag, or "" when absent.
+pub fn cli_str(p: Parsed, name: str) -> str {
+    p.flags.get(name) ?? ""
+}
+
+/// Value of a long flag, falling back to a short alias.
+pub fn cli_alias(p: Parsed, name: str, short: str) -> str {
+    let a = p.flags.get(name) ?? ""
+    if !a.is_empty() { return a }
+    p.flags.get(short) ?? ""
+}
+
+/// True when either the long flag or its short alias is truthy.
+pub fn cli_alias_bool(p: Parsed, name: str, short: str) -> bool {
+    if p.flags.contains(name) && u_bool(p.flags.get(name) ?? "true") { return true }
+    if p.flags.contains(short) && u_bool(p.flags.get(short) ?? "true") { return true }
+    false
+}
+
+/// Positional argument i, or "" when missing.
+pub fn cli_pos(p: Parsed, i: u64) -> str {
+    p.pos.get(i) ?? ""
+}
+
+test "parse root flags and values" {
+    let p = cli_parse(["--json", "-i", "en1", "--fast", "-p"], "i")
+    assert p.cmd == ""
+    assert cli_bool(p, "json")
+    assert cli_bool(p, "fast")
+    assert cli_alias(p, "interface", "i") == "en1"
+    assert cli_bool(p, "probe-only") || cli_alias_bool(p, "probe-only", "p")
+}
+
+test "parse command, subcommand and positionals" {
+    let p = cli_parse(["config", "set", "interface", "en1"], "")
+    assert p.cmd == "config"
+    assert p.sub == "set"
+    assert cli_pos(p, 0) == "interface"
+    assert cli_pos(p, 1) == "en1"
+    assert cli_pos(p, 2) == ""
+    let q = cli_parse(["diagnose", "-f", "json", "-o", "report.json"], "fo")
+    assert q.cmd == "diagnose"
+    assert cli_alias(q, "format", "f") == "json"
+    assert cli_alias(q, "output", "o") == "report.json"
+}
+
+test "parse equals form and booleans" {
+    let p = cli_parse(["crack", "--target=Cafe", "--yes", "--allow-active"], "")
+    assert p.cmd == "crack"
+    assert cli_str(p, "target") == "Cafe"
+    assert cli_bool(p, "yes")
+    assert cli_bool(p, "allow-active")
+    assert !cli_bool(p, "no-connect")
+}
+
+test "parse -- terminates flags" {
+    let p = cli_parse(["server", "create", "--", "--token", "x"], "")
+    assert p.cmd == "server"
+    assert p.sub == "create"
+    assert cli_pos(p, 0) == "--token"
+    assert cli_pos(p, 1) == "x"
+}
+
+test "boolean flag followed by a value flag does not swallow it" {
+    let p = cli_parse(["--auto", "--interface", "en0", "status"], "i")
+    assert p.cmd == "status"
+    assert cli_bool(p, "auto")
+    assert cli_alias(p, "interface", "i") == "en0"
+}

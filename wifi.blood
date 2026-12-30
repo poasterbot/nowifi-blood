@@ -1,0 +1,687 @@
+// macOS platform layer: interfaces, Wi-Fi details, scanning, routes, DHCP,
+// ARP, proxy settings. Everything here shells out to tools that ship with
+// macOS (networksetup, system_profiler, route, ifconfig, ipconfig, arp,
+// scutil); nothing needs Homebrew or third-party packages.
+namespace nowifi
+
+pub struct CmdOut {
+    ok: bool
+    stdout: str
+    stderr: str
+}
+
+/// Run a program with arguments (no shell), 20 second budget.
+pub fn run_cmd(program: str, args: [str]) -> CmdOut needs { std.sys.Process } {
+    run_cmd_timeout(program, args, 20)
+}
+
+/// Run a program with arguments (no shell) and a timeout in seconds.
+pub fn run_cmd_timeout(program: str, args: [str], timeout_s: u64) -> CmdOut needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    cmd.timeout_ns = timeout_s * 1_000_000_000
+    try {
+        let o = std.sys.Process.run(cmd)?
+        CmdOut { ok: true, stdout: o.stdout, stderr: o.stderr }
+    } catch {
+        std.sys.Nonzero { output } => CmdOut { ok: false, stdout: output.stdout, stderr: output.stderr },
+        std.sys.IoError { .. } => CmdOut { ok: false, stdout: "", stderr: "failed to start $program" },
+    }
+}
+
+pub struct WifiInfo {
+    ssid: str
+    bssid: str
+    channel: str
+    security: str
+    rssi: i64
+    name_hint: str
+    valid: bool
+}
+
+pub struct ArpEntry {
+    ip: str
+    mac: str
+    iface: str
+}
+
+pub struct DhcpRoute {
+    cidr: str
+    gateway: str
+}
+
+pub struct ScannedNet {
+    ssid: str
+    bssid: str
+    channel: u64
+    signal: i64
+    security: str
+    wps: bool
+    clients: u64
+    portal_likely: bool
+}
+
+pub fn wifi_empty() -> WifiInfo {
+    WifiInfo { ssid: "", bssid: "", channel: "", security: "", rssi: 0, name_hint: "", valid: false }
+}
+
+/// True when running as root (uid 0).
+pub fn wifi_is_root() -> bool needs { std.sys.Process } {
+    let out = run_cmd("id", ["-u"])
+    out.ok && out.stdout.trim() == "0"
+}
+
+/// Interface name validation: 1-15 chars of letters, digits, dot, underscore, hyphen.
+pub fn wifi_valid_iface(iface: str) -> bool {
+    if iface.is_empty() || iface.len() > 15 { return false }
+    for c in iface.chars() {
+        let u: u32 = c
+        let ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '.' || u == '_' || u == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Wi-Fi interface chosen by networksetup's hardware port table.
+pub fn wifi_default_iface() -> str needs { std.sys.Process } {
+    let out = run_cmd("networksetup", ["-listallhardwareports"])
+    if out.ok {
+        let in_wifi = false
+        for line in out.stdout.lines() {
+            let t = line.trim()
+            if t.starts_with("Hardware Port:") {
+                let port = t["Hardware Port:".len()..].trim()
+                in_wifi = port == "Wi-Fi" || port == "AirPort"
+            } else if in_wifi && t.starts_with("Device:") {
+                let dev = t["Device:".len()..].trim()
+                if wifi_valid_iface(dev) { return dev.clone() }
+            }
+        }
+    }
+    let route = run_cmd("route", ["-n", "get", "default"])
+    if route.ok {
+        for line in route.stdout.lines() {
+            let t = line.trim()
+            if t.starts_with("interface:") {
+                let dev = t["interface:".len()..].trim()
+                if wifi_valid_iface(dev) { return dev.clone() }
+            }
+        }
+    }
+    "en0"
+}
+
+/// The interface that currently carries the default route.
+pub fn wifi_route_iface() -> str needs { std.sys.Process } {
+    let route = run_cmd("route", ["-n", "get", "default"])
+    if route.ok {
+        for line in route.stdout.lines() {
+            let t = line.trim()
+            if t.starts_with("interface:") {
+                let dev = t["interface:".len()..].trim()
+                if wifi_valid_iface(dev) { return dev.clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// Default gateway IP from the routing table.
+pub fn wifi_gateway() -> str needs { std.sys.Process } {
+    let route = run_cmd("route", ["-n", "get", "default"])
+    if route.ok {
+        for line in route.stdout.lines() {
+            let t = line.trim()
+            if t.starts_with("gateway:") {
+                return t["gateway:".len()..].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Normalize a macOS security mode string ("spairport_security_mode_wpa3_personal") to a short label.
+pub fn wifi_security_normalize(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower.contains("wpa3") || lower.contains("sae") { return "WPA3" }
+    if lower.contains("enterprise") || lower.contains("802.1x") { return "WPA2-Enterprise" }
+    if lower.contains("wpa2") || lower.contains("wpa_wpa2") { return "WPA2" }
+    if lower.contains("wpa") { return "WPA" }
+    if lower.contains("wep") { return "WEP" }
+    if lower.contains("none") || lower.contains("open") || raw.is_empty() { return "Open" }
+    raw.clone()
+}
+
+/// First integer in a string (channel "5 (6GHz, 160MHz)" -> 5, "-19 dBm / -93 dBm" -> -19).
+pub fn wifi_first_int(s: str) -> i64 {
+    let out = ""
+    let started = false
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= '0' && u <= '9' {
+            out.push_char(c)
+            started = true
+        } else if u == '-' && !started && out.is_empty() {
+            out.push("-")
+        } else if started {
+            break
+        } else if u == ' ' {
+        } else if !out.is_empty() {
+            break
+        }
+    }
+    if out.is_empty() || out == "-" { return 0 }
+    u_i64_or(out, 0)
+}
+
+fn json_next(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { _ => .None }
+}
+
+fn json_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => .None }
+}
+
+fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { _ => .None }
+}
+
+fn json_str(c: std.json.Cursor, key: str) -> str {
+    json_opt_str(c, key) ?? ""
+}
+
+fn json_val_str(c: std.json.Cursor, key: str) -> str {
+    let f = json_opt(c, key) ?? return ""
+    let kind = try { f.kind()? } catch { _ => return "" }
+    match kind {
+        .Str => try { f.as_str()? } catch { _ => "" },
+        .Number => try { "${f.as_u64()?}" } catch { _ => "" },
+        _ => "",
+    }
+}
+
+/// Parse `system_profiler SPAirPortDataType -json` into Wi-Fi info for `iface`.
+fn wifi_info_from_profiler(text: str, iface: str) -> Option<WifiInfo> needs { std.sys.Process } {
+    if text.trim().is_empty() { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let items = json_opt(root, "SPAirPortDataType") ?? return .None
+    let it = items
+    while json_next(mut it) is .Some(el) {
+        let ifs = json_opt(el, "spairport_airport_interfaces") ?? continue
+        let ii = ifs
+        while json_next(mut ii) is .Some(ifc) {
+            let name = json_str(ifc, "_name")
+            if iface.len() > 0 && name.len() > 0 && name != iface { continue }
+            let cn = json_opt(ifc, "spairport_current_network_information") ?? continue
+            let ssid_raw = json_str(cn, "_name")
+            let bssid_raw = json_str(cn, "spairport_network_bssid")
+            let channel = json_val_str(cn, "spairport_network_channel")
+            let sec = wifi_security_normalize(json_str(cn, "spairport_security_mode"))
+            let sig = json_val_str(cn, "spairport_signal_noise")
+            let ssid = ssid_raw.clone()
+            let hint = ""
+            if ssid.is_empty() || ssid == "<redacted>" {
+                ssid = "<redacted>"
+                hint = wifi_dns_search_domain()
+            }
+            let bssid = bssid_raw.clone()
+            if bssid == "<redacted>" { bssid = "" }
+            return .Some(WifiInfo { ssid, bssid, channel, security: sec, rssi: wifi_first_int(sig), name_hint: hint, valid: true })
+        }
+    }
+    .None
+}
+
+/// Current Wi-Fi details for `iface` (empty + valid=false when unavailable).
+pub fn wifi_info(iface: str) -> WifiInfo needs { std.sys.Process, std.sys.Env } {
+    let sp = run_cmd_timeout("system_profiler", ["SPAirPortDataType", "-json"], 20)
+    if sp.ok {
+        if wifi_info_from_profiler(sp.stdout, iface) is .Some(w) {
+            return w
+        }
+    }
+    let ns = run_cmd("networksetup", ["-getairportnetwork", iface.clone()])
+    if ns.ok {
+        let line = ns.stdout.trim()
+        if line.starts_with("Current Wi-Fi Network:") {
+            let name = line["Current Wi-Fi Network:".len()..].trim()
+            if !name.is_empty() {
+                return WifiInfo { ssid: name.clone(), bssid: "", channel: "", security: "", rssi: 0, name_hint: "", valid: true }
+            }
+        }
+    }
+    let ifc = run_cmd("ifconfig", [iface.clone()])
+    if ifc.ok && ifc.stdout.contains("inet ") {
+        return WifiInfo { ssid: "", bssid: "", channel: "", security: "", rssi: 0, name_hint: wifi_dns_search_domain(), valid: true }
+    }
+    wifi_empty()
+}
+
+/// "hidden network name, possibly home (from DNS) (allow Location Services ...) on en1 (channel ..., -19 dBm)"
+pub fn wifi_describe(w: WifiInfo, iface: str) -> str {
+    if !w.valid {
+        return "interface ${iface} (no Wi-Fi details)"
+    }
+    let name = ""
+    if w.ssid.is_empty() {
+        name = "hidden network name"
+        if !w.name_hint.is_empty() {
+            name = "${name}, possibly ${w.name_hint} (from DNS)"
+        }
+    } else if w.ssid == "<redacted>" {
+        name = "hidden network name"
+        if !w.name_hint.is_empty() {
+            name = "${name}, possibly ${w.name_hint} (from DNS)"
+        }
+        name = "${name} (allow Location Services for your terminal to show it)"
+    } else {
+        name = w.ssid.clone()
+    }
+    if w.channel.is_empty() {
+        return "${name} on ${iface}"
+    }
+    "${name} on ${iface} (channel ${w.channel}, ${w.rssi} dBm)"
+}
+
+/// Friendly network name for logs (SSID, or a placeholder).
+pub fn wifi_network_name(w: WifiInfo) -> str {
+    if w.ssid.is_empty() { return "" }
+    if w.ssid == "<redacted>" { return "hidden network" }
+    w.ssid.clone()
+}
+
+/// Current MAC address of an interface ("ether aa:bb:...").
+pub fn wifi_current_mac(iface: str) -> str needs { std.sys.Process } {
+    let out = run_cmd("ifconfig", [iface.clone()])
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = "${line.trim()}"
+        if t.starts_with("ether ") {
+            return u_before(u_after(t, "ether "), " ")
+        }
+    }
+    ""
+}
+
+/// Normalize a MAC to lowercase colon form; "" when invalid.
+pub fn wifi_norm_mac(mac: str) -> str {
+    let lower = std.text.ascii_lower_str(mac.trim())
+    let parts = lower.split(":")
+    if parts.len() != 6 { return "" }
+    for p in parts {
+        if p.len() != 2 { return "" }
+        for c in p.chars() {
+            let u: u32 = c
+            let ok = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f')
+            if !ok { return "" }
+        }
+    }
+    lower
+}
+
+/// A locally-administered random MAC (first byte has bit 1 set, bit 0 clear).
+pub fn wifi_random_mac() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(6) ?? [0u8, 0u8, 0u8, 0u8, 0u8, 0u8].to_vec()
+    if bytes.len() < 6 { return "02:00:00:00:00:01" }
+    let b0 = (bytes[0] & 0xfc) | 0x02
+    let out = ""
+    let hexd = "0123456789abcdef"
+    let vals = [b0, bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]]
+    let i: u64 = 0
+    for b in vals {
+        if i > 0 { out.push(":") }
+        let hi = b >> 4
+        let lo = b & 15
+        out.push(hexd[hi.to_u64()..hi.to_u64() + 1].clone())
+        out.push(hexd[lo.to_u64()..lo.to_u64() + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// Set the MAC address (needs root; uses sudo -n when not root so it never prompts mid-run).
+pub fn wifi_set_mac(iface: str, mac: str) -> bool needs { std.sys.Process } {
+    let m = wifi_norm_mac(mac)
+    if m.is_empty() { return false }
+    let out = if wifi_is_root() {
+        run_cmd("ifconfig", [iface.clone(), "ether".clone(), m.clone()])
+    } else {
+        run_cmd("sudo", ["-n", "ifconfig".clone(), iface.clone(), "ether".clone(), m.clone()])
+    }
+    out.ok
+}
+
+/// Renew the DHCP lease on an interface.
+pub fn wifi_renew_dhcp(iface: str) -> bool needs { std.sys.Process } {
+    let out = if wifi_is_root() {
+        run_cmd_timeout("ipconfig", ["set".clone(), iface.clone(), "DHCP".clone()], 20)
+    } else {
+        run_cmd_timeout("sudo", ["-n".clone(), "ipconfig".clone(), "set".clone(), iface.clone(), "DHCP".clone()], 20)
+    }
+    out.ok
+}
+
+/// Local IPv4 address of an interface.
+pub fn wifi_local_ip(iface: str) -> str needs { std.sys.Process } {
+    let out = run_cmd("ifconfig", [iface.clone()])
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = "${line.trim()}"
+        if t.starts_with("inet ") {
+            return u_before(u_after(t, "inet "), " ")
+        }
+    }
+    ""
+}
+
+/// First global IPv6 address of an interface (skips fe80 link-local).
+pub fn wifi_ipv6_addr(iface: str) -> str needs { std.sys.Process } {
+    let out = run_cmd("ifconfig", [iface.clone()])
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = "${line.trim()}"
+        if t.starts_with("inet6 ") {
+            let a = u_before(u_after(t, "inet6 "), " ")
+            if !a.starts_with("fe80") && !a.is_empty() { return a }
+        }
+    }
+    ""
+}
+
+/// ARP table entries from `arp -a` ("? (192.168.0.1) at 1c:... on en0 ifscope [ethernet]").
+pub fn wifi_arp_table() -> Vec<ArpEntry> needs { std.sys.Process } {
+    let out = run_cmd("arp", ["-a"])
+    let res: Vec<ArpEntry> = []
+    if !out.ok { return res }
+    for line in out.stdout.lines() {
+        let ip = u_between(line, "(", ")") ?? ""
+        if ip.is_empty() { continue }
+        let rest = u_after(line, ")")
+        let mac = u_between(rest, " at ", " ") ?? ""
+        let ifc = u_between(rest, " on ", " ") ?? ""
+        if mac.is_empty() || mac == "(incomplete)" { continue }
+        res.push(ArpEntry { ip, mac, iface: ifc })
+    }
+    res
+}
+
+/// RFC 8908 captive-portal API URL from DHCP option 114 (via ipconfig getpacket).
+pub fn wifi_capport_url(iface: str) -> str needs { std.sys.Process } {
+    let out = run_cmd("ipconfig", ["getpacket".clone(), iface.clone()])
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("captive_portal_url") {
+            let at = u_find(t, ":")
+            if at != U_MAX { return t[at + 1..].trim().clone() }
+        }
+    }
+    ""
+}
+
+/// DNS resolver IPs from `scutil --dns` (unique, in order).
+pub fn wifi_dns_resolvers() -> Vec<str> needs { std.sys.Process } {
+    let out = run_cmd("scutil", ["--dns"])
+    let res: Vec<str> = []
+    let seen = Set.new<str>()
+    if !out.ok { return res }
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("nameserver[") {
+            let at = u_find(t, ":")
+            if at == U_MAX { continue }
+            let ip = t[at + 1..].trim().clone()
+            if !ip.is_empty() && !seen.contains(ip) {
+                seen.insert(ip.clone())
+                res.push(ip)
+            }
+        }
+    }
+    res
+}
+
+/// First non-"local" DNS search domain from `scutil --dns`.
+pub fn wifi_dns_search_domain() -> str needs { std.sys.Process } {
+    let out = run_cmd("scutil", ["--dns"])
+    if !out.ok { return "" }
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("search domain") {
+            let at = u_find(t, ":")
+            if at == U_MAX { continue }
+            let d = t[at + 1..].trim()
+            if !d.is_empty() && d != "local" { return d.clone() }
+        }
+    }
+    ""
+}
+
+/// DHCP option 121 classless static routes advertised on an interface.
+pub fn wifi_dhcp_routes(iface: str) -> Vec<DhcpRoute> needs { std.sys.Process } {
+    let out = run_cmd("ipconfig", ["getpacket".clone(), iface.clone()])
+    let res: Vec<DhcpRoute> = []
+    if !out.ok { return res }
+    for line in out.stdout.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if !lower.contains("classless_static_route") && !lower.contains("option_121") { continue }
+        let at = u_find(line, ":")
+        if at == U_MAX { continue }
+        let payload = line[at + 1..].clone()
+        let pos: u64 = 0
+        loop {
+            let open = u_find_from(payload, "{", pos)
+            if open == U_MAX { break }
+            let close = u_find_from(payload, "}", open + 1)
+            if close == U_MAX { break }
+            let inside = payload[open + 1..close].trim()
+            let parts = inside.split(",")
+            if parts.len() == 2 {
+                let cidr = parts[0].trim()
+                let gw = parts[1].trim()
+                if !cidr.is_empty() && !gw.is_empty() {
+                    res.push(DhcpRoute { cidr: cidr.clone(), gateway: gw.clone() })
+                }
+            }
+            pos = close + 1
+        }
+    }
+    res
+}
+
+/// Whether an interface is up and has an IPv4 address.
+pub fn wifi_iface_has_ipv4(iface: str) -> bool needs { std.sys.Process } {
+    !wifi_local_ip(iface).is_empty()
+}
+
+/// Up non-Wi-Fi interfaces that have an IPv4 address (secondary-interface candidates).
+pub fn wifi_secondary_ifaces(primary: str) -> Vec<str> needs { std.sys.Process } {
+    let res: Vec<str> = []
+    let out = run_cmd("ifconfig", ["-l"])
+    if !out.ok { return res }
+    for name in out.stdout.trim().split(" ") {
+        if name.is_empty() || name == primary || !wifi_valid_iface(name) { continue }
+        if name.starts_with("lo") || name.starts_with("awdl") || name.starts_with("llw") || name.starts_with("utun") || name.starts_with("bridge") || name.starts_with("anpi") || name.starts_with("gif") || name.starts_with("stf") { continue }
+        if wifi_iface_has_ipv4(name) { res.push(name.clone()) }
+    }
+    res
+}
+
+/// Map an interface to its networksetup service name ("Wi-Fi", "Ethernet", ...).
+pub fn wifi_service_for(iface: str) -> str needs { std.sys.Process } {
+    let out = run_cmd("networksetup", ["-listallhardwareports"])
+    if !out.ok { return iface.clone() }
+    let last_port = ""
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("Hardware Port:") {
+            last_port = t["Hardware Port:".len()..].trim().clone()
+        } else if t.starts_with("Device:") {
+            let dev = t["Device:".len()..].trim()
+            if dev == iface && !last_port.is_empty() { return last_port.clone() }
+        }
+    }
+    iface.clone()
+}
+
+/// Point the system SOCKS proxy of `iface`'s service at 127.0.0.1:port.
+pub fn wifi_set_socks_proxy(iface: str, port: u64) -> bool needs { std.sys.Process } {
+    let svc = wifi_service_for(iface)
+    let a = run_cmd("networksetup", ["-setsocksfirewallproxy".clone(), svc.clone(), "127.0.0.1".clone(), "${port}"])
+    if !a.ok { return false }
+    let b = run_cmd("networksetup", ["-setsocksfirewallproxystate", svc, "on"])
+    b.ok
+}
+
+/// Turn the system SOCKS proxy off for `iface`'s service.
+pub fn wifi_clear_socks_proxy(iface: str) -> bool needs { std.sys.Process } {
+    let svc = wifi_service_for(iface)
+    let out = run_cmd("networksetup", ["-setsocksfirewallproxystate", svc, "off"])
+    out.ok
+}
+
+/// Point the macOS web + HTTPS proxies of `iface`'s service at host:port (optional basic auth).
+pub fn wifi_set_http_proxy(iface: str, host: str, port: u64, user: str, pass: str) -> bool needs { std.sys.Process } {
+    let svc = wifi_service_for(iface)
+    let p = "${port}"
+    if user.is_empty() {
+        let a = run_cmd("networksetup", ["-setwebproxy".clone(), svc.clone(), host.clone(), p.clone()])
+        let b = run_cmd("networksetup", ["-setsecurewebproxy".clone(), svc.clone(), host.clone(), p.clone()])
+        let c = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "on".clone()])
+        let d = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "on".clone()])
+        a.ok && b.ok && c.ok && d.ok
+    } else {
+        let a = run_cmd("networksetup", ["-setwebproxy".clone(), svc.clone(), host.clone(), p.clone(), "on".clone(), user.clone(), pass.clone()])
+        let b = run_cmd("networksetup", ["-setsecurewebproxy".clone(), svc.clone(), host.clone(), p.clone(), "on".clone(), user.clone(), pass.clone()])
+        let c = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "on".clone()])
+        let d = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "on".clone()])
+        a.ok && b.ok && c.ok && d.ok
+    }
+}
+
+/// Turn the macOS web + HTTPS proxies off for `iface`'s service.
+pub fn wifi_clear_http_proxy(iface: str) -> bool needs { std.sys.Process } {
+    let svc = wifi_service_for(iface)
+    let a = run_cmd("networksetup", ["-setwebproxystate".clone(), svc.clone(), "off".clone()])
+    let b = run_cmd("networksetup", ["-setsecurewebproxystate".clone(), svc.clone(), "off".clone()])
+    a.ok && b.ok
+}
+
+/// Join an open or WPA network with networksetup.
+pub fn wifi_join(iface: str, ssid: str, password: str) -> bool needs { std.sys.Process } {
+    if ssid.is_empty() { return false }
+    let out = if password.is_empty() {
+        run_cmd_timeout("networksetup", ["-setairportnetwork".clone(), iface.clone(), ssid.clone()], 45)
+    } else {
+        run_cmd_timeout("networksetup", ["-setairportnetwork".clone(), iface.clone(), ssid.clone(), password.clone()], 45)
+    }
+    out.ok
+}
+
+/// True when the interface is up and running (flags contain UP,RUNNING).
+pub fn wifi_iface_up(iface: str) -> bool needs { std.sys.Process } {
+    let out = run_cmd("ifconfig", [iface.clone()])
+    out.ok && out.stdout.contains("UP") && out.stdout.contains("RUNNING")
+}
+
+fn scan_add(mut res: Vec<ScannedNet>, mut seen: Set<str>, name: str, bssid: str, channel: str, security: str, signal: str) {
+    if name.is_empty() { return }
+    let key = if bssid.is_empty() { "ssid:${name}" } else { bssid.clone() }
+    if seen.contains(key) { return }
+    seen.insert(key.clone())
+    let sec = wifi_security_normalize(security)
+    let lower = std.text.ascii_lower_str(sec)
+    let portal = lower.contains("open") || lower == "" || lower.contains("none")
+    let sig = wifi_first_int(signal)
+    let ch = wifi_first_int(channel)
+    res.push(ScannedNet {
+        ssid: name.clone(),
+        bssid: bssid.clone(),
+        channel: if ch < 0 { 0 } else { ch.to_u64() },
+        signal: if sig == 0 && signal.is_empty() { -99 } else { sig },
+        security: sec,
+        wps: false,
+        clients: 0,
+        portal_likely: portal,
+    })
+}
+
+/// Scan nearby Wi-Fi networks via `system_profiler SPAirPortDataType -json`.
+pub fn wifi_scan() -> Vec<ScannedNet> needs { std.sys.Process } {
+    let res: Vec<ScannedNet> = []
+    let sp = run_cmd_timeout("system_profiler", ["SPAirPortDataType", "-json"], 30)
+    if !sp.ok { return res }
+    let text = sp.stdout.clone()
+    if text.trim().is_empty() { return res }
+    let seen = Set.new<str>()
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let items = json_opt(root, "SPAirPortDataType") ?? return res
+    let it = items
+    while json_next(mut it) is .Some(el) {
+        let ifs = json_opt(el, "spairport_airport_interfaces") ?? continue
+        let ii = ifs
+        while json_next(mut ii) is .Some(ifc) {
+            if json_opt(ifc, "spairport_current_network_information") is .Some(cn) {
+                scan_add(mut res, mut seen, json_str(cn, "_name"), json_str(cn, "spairport_network_bssid"), json_val_str(cn, "spairport_network_channel"), json_str(cn, "spairport_security_mode"), json_val_str(cn, "spairport_signal_noise"))
+            }
+            if json_opt(ifc, "spairport_airport_other_local_wireless_networks") is .Some(others) {
+                let oi = others
+                while json_next(mut oi) is .Some(n) {
+                    scan_add(mut res, mut seen, json_str(n, "_name"), json_str(n, "spairport_network_bssid"), json_val_str(n, "spairport_network_channel"), json_str(n, "spairport_security_mode"), json_val_str(n, "spairport_signal_noise"))
+                }
+            }
+        }
+    }
+    res
+}
+
+test "security labels normalize" {
+    assert wifi_security_normalize("spairport_security_mode_wpa3_personal") == "WPA3"
+    assert wifi_security_normalize("spairport_security_mode_wpa2_personal") == "WPA2"
+    assert wifi_security_normalize("WPA2/WPA3 Enterprise") == "WPA3"
+    assert wifi_security_normalize("spairport_security_mode_none") == "Open"
+    assert wifi_security_normalize("WEP") == "WEP"
+    assert wifi_security_normalize("") == "Open"
+}
+
+test "first int parses channels and dBm" {
+    assert wifi_first_int("5 (6GHz, 160MHz)") == 5
+    assert wifi_first_int("-19 dBm / -93 dBm") == -19
+    assert wifi_first_int("") == 0
+    assert wifi_first_int("nope") == 0
+}
+
+test "mac normalization and validation" {
+    assert wifi_norm_mac("AA:BB:CC:DD:EE:FF") == "aa:bb:cc:dd:ee:ff"
+    assert wifi_norm_mac("aa:bb:cc:dd:ee") == ""
+    assert wifi_norm_mac("zz:bb:cc:dd:ee:ff") == ""
+    assert wifi_valid_iface("en1")
+    assert wifi_valid_iface("en0")
+    assert !wifi_valid_iface("en 1")
+    assert !wifi_valid_iface("")
+}
+
+test "profiler JSON parsing picks interface" {
+  provide { std.sys.Host } {
+    let text = r#"{"SPAirPortDataType":[{"spairport_airport_interfaces":[{"_name":"en0","spairport_current_network_information":{"_name":"Other","spairport_network_channel":"1","spairport_security_mode":"spairport_security_mode_wpa2_personal","spairport_signal_noise":"-70 dBm / -90 dBm"}},{"_name":"en1","spairport_current_network_information":{"_name":"<redacted>","spairport_network_bssid":"aa:bb:cc:dd:ee:ff","spairport_network_channel":"5 (6GHz, 160MHz)","spairport_security_mode":"spairport_security_mode_wpa3_personal","spairport_signal_noise":"-19 dBm / -93 dBm"}}]}]}"#
+    let w = wifi_info_from_profiler(text, "en1") ?? wifi_empty()
+    assert w.valid
+    assert w.ssid == "<redacted>"
+    assert w.bssid == "aa:bb:cc:dd:ee:ff"
+    assert w.channel == "5 (6GHz, 160MHz)"
+    assert w.security == "WPA3"
+    assert w.rssi == -19
+    let w0 = wifi_info_from_profiler(text, "en0") ?? wifi_empty()
+    assert w0.ssid == "Other"
+    assert w0.rssi == -70
+    assert (wifi_info_from_profiler("not json", "en1") is .None)
+  }
+}
+
+test "describe handles hidden and known networks" {
+    let w = WifiInfo { ssid: "Cafe", bssid: "", channel: "36", security: "WPA2", rssi: -55, name_hint: "", valid: true }
+    assert wifi_describe(w, "en1") == "Cafe on en1 (channel 36, -55 dBm)"
+    let h = WifiInfo { ssid: "<redacted>", bssid: "", channel: "5 (6GHz, 160MHz)", security: "WPA3", rssi: -20, name_hint: "home", valid: true }
+    assert wifi_describe(h, "en1").contains("hidden network name, possibly home (from DNS)")
+}

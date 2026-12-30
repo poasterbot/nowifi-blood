@@ -1,0 +1,171 @@
+// JSON model for `nowifi diagnose --json` (same shape as upstream nowifi).
+namespace nowifi
+
+@derive(std.Json)
+pub struct JsonPortal {
+    is_captive: bool
+    type: str
+    vendor: str
+    ssid: str
+    gateway: str
+    url: str
+    auth_methods: Vec<str>
+}
+
+@derive(std.Json)
+pub struct JsonProbe {
+    open: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct JsonWl {
+    domain: str
+    open: bool
+    status_code: u16
+    redirected: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct JsonPort {
+    port: u64
+    service: str
+    is_open: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct JsonProbes {
+    dns: JsonProbe
+    icmp: JsonProbe
+    ipv6: JsonProbe
+    cloudflare: JsonProbe
+    quic: JsonProbe
+    ntp: JsonProbe
+    doh: JsonProbe
+    whitelists: Vec<JsonWl>
+    open_ports: Vec<JsonPort>
+}
+
+@derive(std.Json)
+pub struct JsonBypass {
+    id: str
+    name: str
+    success: bool
+    finding: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct JsonDiagnosis {
+    state: str
+    summary: str
+    next_step: str
+    findings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DiagReport {
+    timestamp: str
+    portal: JsonPortal
+    probes: JsonProbes
+    bypasses: Option<Vec<JsonBypass>>
+    diagnosis: JsonDiagnosis
+}
+
+pub fn diag_portal_json(p: PortalInfo) -> JsonPortal {
+    JsonPortal {
+        is_captive: p.is_captive, type: p.portal_type.clone(), vendor: p.vendor.clone(),
+        ssid: p.ssid.clone(), gateway: p.gateway.clone(), url: p.portal_url.clone(),
+        auth_methods: p.auth_methods.clone(),
+    }
+}
+
+fn diag_probe(s: SignalResult) -> JsonProbe {
+    JsonProbe { open: s.open, details: s.details.clone() }
+}
+
+pub fn diag_probes_json(pr: ProbeResults) -> JsonProbes {
+    let wls: Vec<JsonWl> = []
+    for w in pr.whitelists {
+        wls.push(JsonWl { domain: w.domain.clone(), open: w.open, status_code: w.status_code, redirected: w.redirected, details: w.details.clone() })
+    }
+    let ports: Vec<JsonPort> = []
+    for p in pr.open_ports {
+        ports.push(JsonPort { port: p.port, service: p.service.clone(), is_open: p.open, details: p.details.clone() })
+    }
+    JsonProbes {
+        dns: diag_probe(pr.dns.clone()), icmp: diag_probe(pr.icmp.clone()), ipv6: diag_probe(pr.ipv6.clone()),
+        cloudflare: diag_probe(pr.cloudflare.clone()),
+        quic: JsonProbe { open: pr.quic.open, details: pr.quic.details.clone() },
+        ntp: JsonProbe { open: pr.ntp.open, details: pr.ntp.details.clone() },
+        doh: JsonProbe { open: pr.doh.open, details: pr.doh.details.clone() },
+        whitelists: wls, open_ports: ports,
+    }
+}
+
+/// Feasible technique names from a probe snapshot (read-only findings).
+pub fn diag_findings(p: PortalInfo, pr: ProbeResults) -> Vec<str> {
+    let out: Vec<str> = []
+    if pr.ipv6.open { out.push("IPv6 bypass: ${pr.ipv6.details}") }
+    if p.is_captive {
+        out.push("CNA User-Agent spoof: portal auto-approval may be granted to CNA/Wispr User-Agents".clone())
+        out.push("JS-only bypass: portal enforcement may be client-side JavaScript".clone())
+    }
+    let any_wl = false
+    for w in pr.whitelists {
+        if w.open { any_wl = true }
+    }
+    if any_wl { out.push("Whitelist domain abuse: whitelisted destinations are reachable pre-auth".clone()) }
+    if pr.dns.open { out.push("DNS tunnel: ${pr.dns.details}".clone()) }
+    if pr.icmp.open { out.push("ICMP tunnel: ${pr.icmp.details}".clone()) }
+    if pr.quic.open { out.push("QUIC tunnel: ${pr.quic.details}".clone()) }
+    if pr.ntp.open { out.push("NTP tunnel: ${pr.ntp.details}".clone()) }
+    if pr.doh.open { out.push("DoH tunnel: ${pr.doh.details}".clone()) }
+    if p.gateway.len() > 0 { out.push("HTTP CONNECT abuse: try CONNECT through the gateway proxy".clone()) }
+    out.push("MAC rotate: fresh MAC for a new session".clone())
+    out.push("DHCP rotate: release/renew for a new IP".clone())
+    out
+}
+
+pub fn diag_build(p: PortalInfo, pr: ProbeResults, online: bool, bypasses: Option<Vec<JsonBypass>>) -> DiagReport needs { std.sys.Clock } {
+    let st = det_connection_status(p.clone(), online)
+    let findings = if online { [] } else { diag_findings(p.clone(), pr.clone()) }
+    DiagReport {
+        timestamp: u_now_rfc3339(),
+        portal: diag_portal_json(p),
+        probes: diag_probes_json(pr),
+        bypasses: bypasses.clone(),
+        diagnosis: JsonDiagnosis { state: st.state, summary: st.summary, next_step: st.next_step, findings },
+    }
+}
+
+test "diagnose JSON has upstream top-level keys" {
+    provide { std.sys.Clock.Fixed } {
+        let d = diag_build(det_empty(), probe_empty(), true, .None)
+        let js = std.json.encode(d)
+        assert js.contains("\"portal\":{")
+        assert js.contains("\"is_captive\":false")
+        assert js.contains("\"probes\":{")
+        assert js.contains("\"bypasses\":null")
+        assert js.contains("\"diagnosis\":{")
+        assert js.contains("\"state\":\"online\"")
+        assert js.contains("\"findings\":[]")
+        assert js.contains("\"auth_methods\":[]")
+    }
+}
+
+test "captive diagnosis lists feasible findings" {
+  provide { std.sys.Clock.Fixed } {
+    let p = det_empty()
+    p.is_captive = true
+    p.portal_type = "http_redirect"
+    p.gateway = "10.0.0.1"
+    p.portal_url = "http://10.0.0.1/login"
+    let pr = probe_empty()
+    let d = diag_build(p, pr, false, .None)
+    assert d.diagnosis.state == "login_required"
+    assert d.diagnosis.findings.len() >= 4
+  }
+}

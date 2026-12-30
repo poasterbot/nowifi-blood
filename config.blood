@@ -1,0 +1,240 @@
+// Persistent configuration in ~/.nowifi/config.json. Values saved here are
+// reused when a matching CLI flag is not given. Same keys as upstream nowifi.
+namespace nowifi
+
+@derive(std.Json)
+pub struct Config {
+    interface: str = ""
+    tunnel_server: str = ""
+    dns_domain: str = ""
+    icmp_server: str = ""
+    cf_workers_url: str = ""
+    quic_server: str = ""
+    ntp_server: str = ""
+    vpn_server: str = ""
+    doq_server: str = ""
+    http3_server: str = ""
+    stealth: bool = true
+    auto_login: bool = false
+    auto_accept_terms: bool = false
+    auto_register: bool = false
+    allow_disruption: bool = false
+    setup_done: bool = false
+    ssh_server: str = ""
+    upstream_proxy: str = ""
+    wordlist: str = ""
+    ws_server: str = ""
+    ech_server: str = ""
+    ech_config_list: str = ""
+    masque_server: str = ""
+    wt_server: str = ""
+    h2_proxy: str = ""
+    sse_server: str = ""
+    grpc_server: str = ""
+    connectip_server: str = ""
+    tunnel_token: str = ""
+    tunnel_cert_pin: str = ""
+    allow_affects_others: bool = false
+    report_failures: bool = true
+}
+
+/// Config keys in the order `config list` prints them.
+pub fn cfg_keys() -> Vec<str> {
+    [
+        "interface", "tunnel_server", "dns_domain", "icmp_server", "cf_workers_url",
+        "quic_server", "ntp_server", "vpn_server", "doq_server", "http3_server",
+        "stealth", "auto_login", "auto_accept_terms", "auto_register", "allow_disruption",
+        "setup_done", "ssh_server", "upstream_proxy", "wordlist", "ws_server", "ech_server",
+        "ech_config_list", "masque_server", "wt_server", "h2_proxy", "sse_server",
+        "grpc_server", "connectip_server", "tunnel_token", "tunnel_cert_pin",
+        "allow_affects_others", "report_failures",
+    ]
+}
+
+/// Keys whose values are printed redacted by `config list` unless --show-secrets.
+pub fn cfg_is_secret(key: str) -> bool {
+    key == "tunnel_token" || key == "cf_workers_url" || key == "upstream_proxy" || key == "ssh_server"
+}
+
+pub fn cfg_default() -> Config {
+    Config {}
+}
+
+pub fn cfg_path() -> str needs { std.sys.Env } {
+    u_state_path("config.json")
+}
+
+/// Load the config; defaults on a missing or malformed file.
+pub fn cfg_load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = cfg_path()
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if text.trim().is_empty() { return cfg_default() }
+    std.json.decode<Config>(text) ?? cfg_default()
+}
+
+/// Save the config atomically, creating ~/.nowifi first.
+pub fn cfg_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !u_ensure_state_dir() { return false }
+    let data = std.json.encode(c)
+    let with_nl = "${data}\n"
+    try { std.sys.Fs.write_atomic(cfg_path(), std.bytes.of_str(with_nl))?; true } catch { _ => false }
+}
+
+/// String value of one key (booleans render as "true"/"false").
+pub fn cfg_get(c: Config, key: str) -> Option<str> {
+    match key {
+        "interface" => .Some(c.interface.clone()),
+        "tunnel_server" => .Some(c.tunnel_server.clone()),
+        "dns_domain" => .Some(c.dns_domain.clone()),
+        "icmp_server" => .Some(c.icmp_server.clone()),
+        "cf_workers_url" => .Some(c.cf_workers_url.clone()),
+        "quic_server" => .Some(c.quic_server.clone()),
+        "ntp_server" => .Some(c.ntp_server.clone()),
+        "vpn_server" => .Some(c.vpn_server.clone()),
+        "doq_server" => .Some(c.doq_server.clone()),
+        "http3_server" => .Some(c.http3_server.clone()),
+        "stealth" => .Some(cfg_bool_str(c.stealth)),
+        "auto_login" => .Some(cfg_bool_str(c.auto_login)),
+        "auto_accept_terms" => .Some(cfg_bool_str(c.auto_accept_terms)),
+        "auto_register" => .Some(cfg_bool_str(c.auto_register)),
+        "allow_disruption" => .Some(cfg_bool_str(c.allow_disruption)),
+        "setup_done" => .Some(cfg_bool_str(c.setup_done)),
+        "ssh_server" => .Some(c.ssh_server.clone()),
+        "upstream_proxy" => .Some(c.upstream_proxy.clone()),
+        "wordlist" => .Some(c.wordlist.clone()),
+        "ws_server" => .Some(c.ws_server.clone()),
+        "ech_server" => .Some(c.ech_server.clone()),
+        "ech_config_list" => .Some(c.ech_config_list.clone()),
+        "masque_server" => .Some(c.masque_server.clone()),
+        "wt_server" => .Some(c.wt_server.clone()),
+        "h2_proxy" => .Some(c.h2_proxy.clone()),
+        "sse_server" => .Some(c.sse_server.clone()),
+        "grpc_server" => .Some(c.grpc_server.clone()),
+        "connectip_server" => .Some(c.connectip_server.clone()),
+        "tunnel_token" => .Some(c.tunnel_token.clone()),
+        "tunnel_cert_pin" => .Some(c.tunnel_cert_pin.clone()),
+        "allow_affects_others" => .Some(cfg_bool_str(c.allow_affects_others)),
+        "report_failures" => .Some(cfg_bool_str(c.report_failures)),
+        _ => .None,
+    }
+}
+
+pub fn cfg_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Set one key from its string form. Returns false for an unknown key.
+pub fn cfg_set(mut c: Config, key: str, value: str) -> bool {
+    match key {
+        "interface" => c.interface = value.clone(),
+        "tunnel_server" => c.tunnel_server = value.clone(),
+        "dns_domain" => c.dns_domain = value.clone(),
+        "icmp_server" => c.icmp_server = value.clone(),
+        "cf_workers_url" => c.cf_workers_url = value.clone(),
+        "quic_server" => c.quic_server = value.clone(),
+        "ntp_server" => c.ntp_server = value.clone(),
+        "vpn_server" => c.vpn_server = value.clone(),
+        "doq_server" => c.doq_server = value.clone(),
+        "http3_server" => c.http3_server = value.clone(),
+        "stealth" => c.stealth = u_bool(value),
+        "auto_login" => c.auto_login = u_bool(value),
+        "auto_accept_terms" => c.auto_accept_terms = u_bool(value),
+        "auto_register" => c.auto_register = u_bool(value),
+        "allow_disruption" => c.allow_disruption = u_bool(value),
+        "setup_done" => c.setup_done = u_bool(value),
+        "ssh_server" => c.ssh_server = value.clone(),
+        "upstream_proxy" => c.upstream_proxy = value.clone(),
+        "wordlist" => c.wordlist = value.clone(),
+        "ws_server" => c.ws_server = value.clone(),
+        "ech_server" => c.ech_server = value.clone(),
+        "ech_config_list" => c.ech_config_list = value.clone(),
+        "masque_server" => c.masque_server = value.clone(),
+        "wt_server" => c.wt_server = value.clone(),
+        "h2_proxy" => c.h2_proxy = value.clone(),
+        "sse_server" => c.sse_server = value.clone(),
+        "grpc_server" => c.grpc_server = value.clone(),
+        "connectip_server" => c.connectip_server = value.clone(),
+        "tunnel_token" => c.tunnel_token = value.clone(),
+        "tunnel_cert_pin" => c.tunnel_cert_pin = value.clone(),
+        "allow_affects_others" => c.allow_affects_others = u_bool(value),
+        "report_failures" => c.report_failures = u_bool(value),
+        _ => return false,
+    }
+    true
+}
+
+/// Unset one key: string fields go back to "", booleans to their default.
+pub fn cfg_unset(mut c: Config, key: str) -> bool {
+    let d = cfg_default()
+    let v = cfg_get(d, key) ?? return false
+    cfg_set(mut c, key, v)
+}
+
+/// Redact a token-bearing URL or credential for display.
+pub fn cfg_redact(value: str) -> str {
+    if value.len() <= 4 { return "****" }
+    let head = value[..2].clone()
+    let tail = value[value.len() - 2..].clone()
+    "${head}****${tail}"
+}
+
+/// Parse "key=value" (for `config set`), returning None when there is no '='.
+pub fn cfg_parse_pair(s: str) -> Option<(str, str)> {
+    let at = u_find(s, "=")
+    if at == U_MAX { return .None }
+    .Some((s[..at].trim().clone(), s[at + 1..].trim().clone()))
+}
+
+test "defaults match upstream" {
+    let c = cfg_default()
+    assert c.stealth
+    assert c.report_failures
+    assert !c.allow_disruption
+    assert c.interface.is_empty()
+}
+
+test "decode fills missing fields with defaults" {
+    let c: Config = std.json.decode(r#"{"interface":"en0","stealth":false}"#) ?? cfg_default()
+    assert c.interface == "en0"
+    assert !c.stealth
+    assert c.report_failures
+    assert c.auto_login == false
+}
+
+test "round trip encode/decode" {
+    let c = cfg_default()
+    assert cfg_set(mut c, "interface", "en1")
+    assert cfg_set(mut c, "h2_proxy", "https://proxy.example.com")
+    assert cfg_set(mut c, "auto_login", "yes")
+    let enc = std.json.encode(c)
+    let back: Config = std.json.decode<Config>(enc) ?? cfg_default()
+    assert back.interface == "en1"
+    assert back.h2_proxy == "https://proxy.example.com"
+    assert back.auto_login
+    assert back.stealth
+}
+
+test "get, set and unset every key" {
+    let c = cfg_default()
+    for k in cfg_keys() {
+        let cur = cfg_get(c, k) ?? "MISSING"
+        assert cur != "MISSING"
+        let want = if cur == "true" || cur == "false" { "true" } else { "1" }
+        assert cfg_set(mut c, k, "1")
+        assert cfg_get(c, k) == .Some(want)
+        assert cfg_unset(mut c, k)
+    }
+    assert !cfg_set(mut c, "nope", "1")
+    assert cfg_get(c, "nope") is .None
+    assert !cfg_unset(mut c, "nope")
+}
+
+test "redaction hides the middle" {
+    assert cfg_redact("abcdef") == "ab****ef"
+    assert cfg_redact("abc") == "****"
+}
+
+test "parse pair" {
+    assert cfg_parse_pair("stealth=false") == .Some(("stealth", "false"))
+    assert cfg_parse_pair("nope") is .None
+}

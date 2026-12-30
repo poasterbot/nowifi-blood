@@ -1,0 +1,241 @@
+// `nowifi ui`: a local web dashboard served by a tiny HTTP/1.1 server in
+// Blood. One page, JSON endpoints, no external assets.
+namespace nowifi
+
+@derive(std.Json)
+pub struct UiStatus {
+    iface: str
+    network: str
+    online: bool
+    state: str
+    summary: str
+    next_step: str
+    gateway: str
+    portal_url: str
+    vendor: str
+    portal_type: str
+}
+
+@derive(std.Json)
+pub struct UiConnect {
+    ok: bool
+    bypass: str
+    results: Vec<JsonBypass>
+    session: Option<Session>
+}
+
+@derive(std.Json)
+pub struct UiScanNet {
+    ssid: str
+    bssid: str
+    channel: u64
+    signal_dbm: i64
+    security: str
+    wps: bool
+    clients: u64
+    portal_likely: bool
+}
+
+pub fn ui_scan_json() -> Vec<UiScanNet> needs { std.sys.Process } {
+    let out: Vec<UiScanNet> = []
+    for n in wifi_scan() {
+        out.push(UiScanNet { ssid: n.ssid.clone(), bssid: n.bssid.clone(), channel: n.channel, signal_dbm: n.signal, security: n.security.clone(), wps: n.wps, clients: n.clients, portal_likely: n.portal_likely })
+    }
+    out
+}
+
+fn ui_respond(client: std.os.Fd, status: str, ctype: str, body: str) needs { std.sys.Net } {
+    let msg = "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+    let _ = net_tcp_send(client, msg)
+}
+
+fn ui_iface() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = cfg_load()
+    if !c.interface.is_empty() { return c.interface.clone() }
+    wifi_default_iface()
+}
+
+/// Status snapshot used by /api/status.
+pub fn ui_status(iface: str) -> UiStatus needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Env } {
+    let w = wifi_info(iface)
+    let p = det_detect(iface)
+    let online = probe_has_internet()
+    let st = det_connection_status(p.clone(), online)
+    UiStatus {
+        iface: iface.clone(), network: wifi_describe(w, iface), online,
+        state: st.state, summary: st.summary, next_step: st.next_step,
+        gateway: p.gateway.clone(), portal_url: p.portal_url.clone(), vendor: p.vendor.clone(), portal_type: p.portal_type.clone(),
+    }
+}
+
+/// Run one non-interactive bypass session for the dashboard.
+pub fn ui_connect(iface: str) -> UiConnect needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let started = std.sys.Clock.now()
+    let c = cfg_load()
+    let p = det_detect(iface)
+    let probes = probe_all(iface, true)
+    let bc = bypass_cfg(iface)
+    bc.gateway = p.gateway.clone()
+    bc.portal_url = p.portal_url.clone()
+    bc.portal_vendor = p.vendor.clone()
+    bc.capport_url = wifi_capport_url(iface)
+    bc.dhcp_routes = wifi_dhcp_routes(iface)
+    bc.secondary_ifaces = wifi_secondary_ifaces(iface)
+    bc.allow_disruption = c.allow_disruption || c.allow_affects_others
+    bc.approve_all = true
+    bc.interactive = false
+    bc.fast = true
+    bc.tunnel_server = c.tunnel_server.clone()
+    bc.upstream_proxy = c.upstream_proxy.clone()
+    bc.cf_workers_url = c.cf_workers_url.clone()
+    let j = guard_begin(iface)
+    let results = bypass_run_all(probes, mut bc, mut j)
+    let win = ""
+    let ok = false
+    let jb: Vec<JsonBypass> = []
+    for r in results {
+        jb.push(JsonBypass { id: r.id.clone(), name: r.name.clone(), success: r.success, finding: r.finding, details: r.details.clone() })
+        if r.success && !r.finding { ok = true; win = r.id.clone() }
+    }
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    let w = wifi_info(iface)
+    let sr: Vec<SessionResult> = []
+    for r in jb.clone() {
+        sr.push(SessionResult { id: r.id.clone(), name: r.name.clone(), success: r.success, finding: r.finding, details: r.details.clone() })
+    }
+    let sess = sess_new("s${std.sys.Clock.now()}", wifi_network_name(w), p.gateway.clone(), p.vendor.clone(), p.portal_type.clone(), win.clone(), ok, elapsed, sr)
+    let _ = sess_append(sess.clone())
+    UiConnect { ok, bypass: win, results: jb, session: .Some(sess) }
+}
+
+fn ui_handle(client: std.os.Fd, port: u16) needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, http.Client } {
+    let req = net_tcp_read_headers(client, 5000)
+    if req.is_empty() { return }
+    let line = req.lines().get(0) ?? ""
+    let parts = line.split(" ")
+    let method = parts.get(0) ?? "GET"
+    let raw_path = parts.get(1) ?? "/"
+    let path = u_before(raw_path, "?")
+    if path == "/" || path == "/index.html" {
+        ui_respond(client, "200 OK", "text/html; charset=utf-8", UI_HTML.clone())
+        return
+    }
+    if path == "/api/status" {
+        let s = ui_status(ui_iface())
+        ui_respond(client, "200 OK", "application/json", std.json.encode(s))
+        return
+    }
+    if path == "/api/techniques" {
+        let list: Vec<Tech> = []
+        for t in tech_portal() { list.push(t.clone()) }
+        ui_respond(client, "200 OK", "application/json", std.json.encode(list))
+        return
+    }
+    if path == "/api/scan" {
+        ui_respond(client, "200 OK", "application/json", std.json.encode(ui_scan_json()))
+        return
+    }
+    if path == "/api/history" {
+        ui_respond(client, "200 OK", "application/json", std.json.encode(sess_load()))
+        return
+    }
+    if path == "/api/diagnose" {
+        let iface = ui_iface()
+        let p = det_detect(iface)
+        let online = probe_has_internet()
+        let probes = probe_all(iface, true)
+        let d = diag_build(p, probes, online, .None)
+        ui_respond(client, "200 OK", "application/json", std.json.encode(d))
+        return
+    }
+    if path == "/api/connect" {
+        let r = ui_connect(ui_iface())
+        ui_respond(client, "200 OK", "application/json", std.json.encode(r))
+        return
+    }
+    let _ = (method, port)
+    ui_respond(client, "404 Not Found", "text/plain", "not found\n")
+}
+
+/// Serve the dashboard on 127.0.0.1:port until the process is stopped.
+pub fn ui_serve(port: u16) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, http.Client } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None })? } catch {
+        _ => { out("nowifi ui: cannot bind 127.0.0.1:${port}\n"); return 1 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    out("nowifi dashboard: http://127.0.0.1:${port}/\n")
+    out("Press Ctrl+C to stop.\n")
+    loop {
+        if srv_accept(listener) is .Some(client) {
+            ui_handle(client, port)
+            std.sys.Net.close_quiet(move client)
+        }
+        if port == 0 { break }
+    }
+    0
+}
+
+pub const UI_HTML: str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>nowifi — Blood dashboard</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Segoe UI,sans-serif;background:#0b0f14;color:#e6edf3}
+header{padding:22px 28px;border-bottom:1px solid #1f2a37;display:flex;align-items:baseline;gap:14px}
+h1{margin:0;font-size:20px;letter-spacing:.3px}
+.sub{color:#8b98a5;font-size:13px}
+main{max-width:1080px;margin:0 auto;padding:24px 20px;display:grid;gap:18px}
+.card{background:#111821;border:1px solid #1f2a37;border-radius:12px;padding:18px 20px}
+.card h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.8px;color:#8b98a5}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+button{background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}
+button.ghost{background:#1a2430;color:#c9d4df}
+button:disabled{opacity:.5;cursor:default}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700}
+.ok{background:#12361f;color:#5fe08a}.warn{background:#3a2a10;color:#f0b45a}.bad{background:#3a1518;color:#ff7b84}.info{background:#142a44;color:#7cc4ff}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:6px 8px;border-bottom:1px solid #1a2430;text-align:left;vertical-align:top}
+th{color:#8b98a5;font-weight:600}
+pre{white-space:pre-wrap;word-break:break-word;margin:0;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c9d4df}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
+.muted{color:#8b98a5}
+</style></head><body>
+<header><h1>nowifi</h1><span class="sub">Blood single-binary clone · no dependencies · macOS arm64</span></header>
+<main>
+<div class="card"><h2>Connection</h2>
+<div id="status" class="muted">loading…</div>
+<div class="row" style="margin-top:14px">
+<button id="btnConnect">Connect me</button>
+<button id="btnDiag" class="ghost">Diagnose</button>
+<button id="btnScan" class="ghost">Scan networks</button>
+<button id="btnHist" class="ghost">History</button>
+</div></div>
+<div class="card"><h2>Output</h2><pre id="out">Ready.</pre></div>
+<div class="grid2">
+<div class="card"><h2>Nearby networks</h2><div id="scan" class="muted">—</div></div>
+<div class="card"><h2>Portal techniques (39)</h2><div id="tech" class="muted">—</div></div>
+</div>
+<div class="card"><h2>Session history</h2><div id="hist" class="muted">—</div></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+async function getJSON(u){const r=await fetch(u);return r.json()}
+async function loadStatus(){try{const s=await getJSON("/api/status");
+const cls=s.online?"ok":(s.state==="login_required"?"warn":"bad");
+$("status").innerHTML=`<div><span class="pill ${cls}">${esc(s.state)}</span> &nbsp; <b>${esc(s.iface)}</b> — ${esc(s.network)}</div>
+<div style="margin-top:6px">${esc(s.summary)}</div><div class="muted">${esc(s.next_step)}</div>
+<div class="muted" style="margin-top:6px">gateway ${esc(s.gateway||"—")} · portal ${esc(s.portal_url||"—")} · vendor ${esc(s.vendor||"—")}</div>`}catch(e){$("status").textContent="status error: "+e}}
+$("btnDiag").onclick=async()=>{ $("out").textContent="Running diagnosis (probes can take ~20s)…";
+try{const d=await getJSON("/api/diagnose");$("out").textContent=JSON.stringify(d,null,2)}catch(e){$("out").textContent="error: "+e}};
+$("btnConnect").onclick=async()=>{ $("out").textContent="Running bypass session…";$("btnConnect").disabled=true;
+try{const r=await getJSON("/api/connect");$("out").textContent=JSON.stringify(r,null,2);loadStatus()}catch(e){$("out").textContent="error: "+e}$("btnConnect").disabled=false};
+$("btnScan").onclick=async()=>{ $("out").textContent="Scanning…";try{const a=await getJSON("/api/scan");
+$("scan").innerHTML="<table><tr><th>SSID</th><th>dBm</th><th>Ch</th><th>Security</th><th>Portal?</th></tr>"+a.map(n=>`<tr><td>${esc(n.ssid)}</td><td>${n.signal_dbm}</td><td>${n.channel}</td><td>${esc(n.security)}</td><td>${n.portal_likely?"likely":"—"}</td></tr>`).join("")+"</table>";
+$("out").textContent=a.length+" networks found"}catch(e){$("out").textContent="error: "+e}};
+$("btnHist").onclick=async()=>{try{const a=await getJSON("/api/history");
+$("hist").innerHTML=a.length?"<table><tr><th>When</th><th>SSID</th><th>Bypass</th><th>OK</th></tr>"+a.map(s=>`<tr><td>${esc(s.timestamp)}</td><td>${esc(s.ssid||"—")}</td><td>${esc(s.bypass||"—")}</td><td>${s.success?"yes":"no"}</td></tr>`).join("")+"</table>":"No sessions yet."}catch(e){$("out").textContent="error: "+e}};
+(async()=>{loadStatus();try{const t=await getJSON("/api/techniques");
+$("tech").innerHTML="<table><tr><th>#</th><th>Technique</th><th>Notes</th></tr>"+t.map(x=>`<tr><td>${x.num}</td><td>${esc(x.name)}</td><td class="muted">${esc(x.requires_server?"needs server":"")}${x.finding_only?" finding only":""}${x.opt_in?" opt-in":""}</td></tr>`).join("")+"</table>"}catch(e){}})();
+</script></body></html>
+"##

@@ -1,0 +1,178 @@
+// Restore journal: every network change (MAC, SOCKS proxy, static routes)
+// is written to ~/.nowifi/restore.json before it is made, so Ctrl+C,
+// termination, or a later `nowifi reset` puts the original state back.
+namespace nowifi
+
+@derive(std.Json)
+pub struct Journal {
+    version: u64 = 1
+    pid: u64 = 0
+    updated: str = ""
+    interface: str = ""
+    original_mac: str = ""
+    proxy: bool = false
+    proxy_port: u64 = 0
+    http_proxy: bool = false
+    routes: Vec<str> = []
+}
+
+/// Path of the journal: /var/run/nowifi/restore.json for root, else ~/.nowifi/restore.json.
+pub fn guard_path() -> str needs { std.sys.Env, std.sys.Process } {
+    if wifi_is_root() { return "/var/run/nowifi/restore.json" }
+    u_state_path("restore.json")
+}
+
+pub fn guard_new(iface: str) -> Journal {
+    Journal { version: 1, pid: 0, updated: "", interface: iface.clone(), original_mac: "", proxy: false, proxy_port: 0, http_proxy: false, routes: [] }
+}
+
+/// Load the journal; None when missing or unreadable.
+pub fn guard_load() -> Option<Journal> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let path = guard_path()
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    if text.trim().is_empty() { return .None }
+    let j = std.json.decode<Journal>(text) ?? return .None
+    .Some(j)
+}
+
+pub fn guard_save(j: Journal) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let path = guard_path()
+    let parent = std.path.parent(path) ?? ""
+    let have_parent = if parent.is_empty() { true } else { try { std.sys.Fs.exists(parent)? } catch { _ => false } }
+    if !have_parent {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { _ => false }
+    }
+    let j2 = Journal { updated: u_now_rfc3339(), ..j.clone() }
+    let data = std.json.encode(j2)
+    let with_nl = "${data}\n"
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(with_nl))?; true } catch { _ => false }
+}
+
+/// Remove the journal file (after a clean restore).
+pub fn guard_clear() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let path = guard_path()
+    try { std.sys.Fs.remove(path)?; true } catch { _ => true }
+}
+
+/// True when an unrestored journal is on disk.
+pub fn guard_pending() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    guard_load() is .Some(_)
+}
+
+/// Begin (or resume) a journal for `iface`, recording the current MAC first.
+pub fn guard_begin(iface: str) -> Journal needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if guard_load() is .Some(old) {
+        if old.interface == iface || old.interface.is_empty() { return old }
+        // Different interface: restore the old one first, then start fresh.
+        let _ = guard_restore(old)
+    }
+    let j = guard_new(iface)
+    j.original_mac = wifi_current_mac(iface)
+    let _ = guard_save(j)
+    j
+}
+
+/// Change the MAC, remembering the original for restore.
+pub fn guard_set_mac(mut j: Journal, iface: str, mac: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if j.original_mac.is_empty() {
+        j.original_mac = wifi_current_mac(iface)
+    }
+    j.interface = iface.clone()
+    let _ = guard_save(j)
+    wifi_set_mac(iface, mac)
+}
+
+/// Turn on the system SOCKS proxy at 127.0.0.1:port, recording it for restore.
+pub fn guard_set_proxy(mut j: Journal, iface: str, port: u64) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    j.interface = iface.clone()
+    j.proxy = true
+    j.proxy_port = port
+    let _ = guard_save(j)
+    wifi_set_socks_proxy(iface, port)
+}
+
+/// Point the macOS web + HTTPS proxies at an upstream proxy, recording it.
+pub fn guard_set_http_proxy(mut j: Journal, iface: str, host: str, port: u64, user: str, pass: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    j.interface = iface.clone()
+    j.http_proxy = true
+    let _ = guard_save(j)
+    wifi_set_http_proxy(iface, host, port, user, pass)
+}
+
+/// Add a static route via the gateway, recording it for restore.
+pub fn guard_add_route(mut j: Journal, cidr: str, gateway: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let out = if wifi_is_root() {
+        run_cmd("route", ["-n".clone(), "add".clone(), "-net".clone(), cidr.clone(), gateway.clone()])
+    } else {
+        run_cmd("sudo", ["-n".clone(), "route".clone(), "-n".clone(), "add".clone(), "-net".clone(), cidr.clone(), gateway.clone()])
+    }
+    if !out.ok { return false }
+    j.routes.push("${cidr} ${gateway}")
+    let _ = guard_save(j)
+    true
+}
+
+/// Undo every recorded change and delete the journal.
+pub fn guard_restore(j: Journal) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let iface = j.interface.clone()
+    if !j.original_mac.is_empty() && iface.len() > 0 {
+        let cur = wifi_current_mac(iface)
+        if cur != j.original_mac {
+            let _ = wifi_set_mac(iface, j.original_mac)
+            let _ = wifi_renew_dhcp(iface)
+        }
+    }
+    if j.proxy && iface.len() > 0 {
+        let _ = wifi_clear_socks_proxy(iface)
+    }
+    if j.http_proxy && iface.len() > 0 {
+        let _ = wifi_clear_http_proxy(iface)
+    }
+    for r in j.routes {
+        let parts = r.split(" ")
+        if parts.len() == 2 {
+            let args = if wifi_is_root() {
+                ["-n", "delete", "-net", parts[0].clone(), parts[1].clone()]
+            } else {
+                ["-n", "delete", "-net", parts[0].clone(), parts[1].clone()]
+            }
+            if wifi_is_root() {
+                let _ = run_cmd("route", args)
+            } else {
+                let _ = run_cmd("sudo", ["-n", "route", "-n", "delete", "-net", parts[0].clone(), parts[1].clone()])
+            }
+        }
+    }
+    let _ = guard_clear()
+    true
+}
+
+/// Restore from the journal file, if any. Returns true when a journal was restored.
+pub fn guard_restore_file() -> bool needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if guard_load() is .Some(j) {
+        let _ = guard_restore(j)
+        true
+    } else {
+        false
+    }
+}
+
+test "journal round trips through JSON" {
+    let j = Journal { version: 1, pid: 42, updated: "2026-01-01T00:00:00Z", interface: "en1", original_mac: "aa:bb:cc:dd:ee:ff", proxy: true, proxy_port: 1080, http_proxy: false, routes: ["10.0.0.0/8 192.168.0.1"] }
+    let enc = std.json.encode(j)
+    let back = std.json.decode<Journal>(enc) ?? Journal {}
+    assert back.interface == "en1"
+    assert back.original_mac == "aa:bb:cc:dd:ee:ff"
+    assert back.proxy
+    assert back.proxy_port == 1080
+    assert back.routes.len() == 1
+    assert back.routes[0] == "10.0.0.0/8 192.168.0.1"
+}
+
+test "empty journal decodes with defaults" {
+    let back = std.json.decode<Journal>("{}") ?? Journal {}
+    assert back.version == 1
+    assert back.interface == ""
+    assert back.routes.len() == 0
+    assert !back.proxy
+}

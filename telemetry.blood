@@ -1,0 +1,173 @@
+// Anonymous telemetry (opt-in, disabled by default) and the daily heartbeat.
+// In this fork build the heartbeat is opt-IN too: it only fires when
+// NOWIFI_ENABLE_HEARTBEAT is truthy (and not suppressed by DO_NOT_TRACK,
+// NO_TELEMETRY or NOWIFI_NO_TELEMETRY).
+namespace nowifi
+
+pub const TEL_DEFAULT_ENDPOINT: str = "https://nowifi-telemetry.mikkoparkkola.workers.dev"
+pub const HB_ENDPOINT: str = "https://telemetry.revaluator.ai/v1/heartbeat"
+
+@derive(std.Json)
+pub struct TelConfig {
+    enabled: bool = false
+    endpoint: str = ""
+}
+
+@derive(std.Json)
+pub struct TelEvent {
+    technique: str
+    success: bool
+    provider: str
+    duration_ms: u64
+    version: str
+    os_arch: str
+}
+
+pub fn tel_path() -> str needs { std.sys.Env } {
+    u_state_path("telemetry.json")
+}
+
+pub fn tel_load() -> TelConfig needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(tel_path())? } catch { _ => "" }
+    if text.trim().is_empty() { return TelConfig {} }
+    std.json.decode<TelConfig>(text) ?? TelConfig {}
+}
+
+pub fn tel_save(c: TelConfig) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !u_ensure_state_dir() { return false }
+    let data = "${std.json.encode(c)}\n"
+    try { std.sys.Fs.write_atomic(tel_path(), std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+pub fn tel_endpoint(c: TelConfig) -> str {
+    if c.endpoint.is_empty() { TEL_DEFAULT_ENDPOINT } else { c.endpoint.clone() }
+}
+
+/// Submit one event when telemetry is enabled (fire-and-forget).
+pub fn tel_submit(technique: str, success: bool, provider: str, duration_ms: u64) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let c = tel_load()
+    if !c.enabled { return }
+    let ev = TelEvent { technique: technique.clone(), success, provider: provider.clone(), duration_ms, version: "0.1.0".clone(), os_arch: "darwin/arm64".clone() }
+    let body = std.json.encode(ev)
+    let _ = http_post_json("${tel_endpoint(c)}/event", body, 5000)
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat (opt-in in this fork)
+// ---------------------------------------------------------------------------
+
+/// Suppressing env vars (any value except 0/false) force the heartbeat off.
+pub fn hb_suppressed() -> bool needs { std.sys.Env } {
+    u_env_flag("DO_NOT_TRACK") || u_env_flag("NO_TELEMETRY") || u_env_flag("NOWIFI_NO_TELEMETRY")
+}
+
+/// True when the heartbeat is opted in and not suppressed.
+pub fn hb_enabled() -> bool needs { std.sys.Env } {
+    if hb_suppressed() { return false }
+    u_env_flag("NOWIFI_ENABLE_HEARTBEAT")
+}
+
+fn hb_dir() -> str needs { std.sys.Env } {
+    std.path.join(u_state_dir(), "heartbeat")
+}
+
+fn hb_read(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let p = std.path.join(hb_dir(), name)
+    let t = try { std.sys.Fs.read_text(p)? } catch { _ => "" }
+    let out = ""
+    out.push(t.trim())
+    out
+}
+
+fn hb_write(name: str, value: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = hb_dir()
+    let ok = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !ok { return false }
+    let p = std.path.join(dir, name)
+    let data = "${value}\n"
+    try { std.sys.Fs.write_atomic(p, std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+fn hb_rand_hex(bytes: u64) -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(bytes) ?? [0u8].to_vec()
+    u_hex(b)
+}
+
+@derive(std.Json)
+pub struct HbPayload {
+    project: str
+    event: str
+    version: str
+    runtime: str
+    install_id: str
+    install_date: str
+    machine_id: str
+}
+
+/// Send one heartbeat if opted in and none was sent today (UTC).
+/// Returns true when a heartbeat was sent.
+pub fn hb_maybe_send() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    if !hb_enabled() { return false }
+    let today = u_now_compact()
+    let day = today[..8].clone()
+    let last = hb_read("last_sent")
+    if last == day { return false }
+    let id = hb_read("install_id")
+    if id.is_empty() {
+        id = hb_rand_hex(16)
+        let _ = hb_write("install_id", id.clone())
+    }
+    let created = hb_read("install_date")
+    if created.is_empty() {
+        created = day.clone()
+        let _ = hb_write("install_date", created.clone())
+    }
+    let machine = hb_read("machine_id")
+    if machine.is_empty() {
+        machine = hb_rand_hex(16)
+        let _ = hb_write("machine_id", machine.clone())
+    }
+    let p = HbPayload { project: "nowifi".clone(), event: "heartbeat".clone(), version: "0.1.0".clone(), runtime: "darwin/arm64".clone(), install_id: id, install_date: created, machine_id: machine }
+    let r = http_post_json(HB_ENDPOINT, std.json.encode(p), 6000)
+    if r.ok && r.status >= 200 && r.status < 300 {
+        let _ = hb_write("last_sent", day)
+        return true
+    }
+    false
+}
+
+test "telemetry defaults to disabled and default endpoint" {
+    let c = TelConfig {}
+    assert !c.enabled
+    assert tel_endpoint(c) == TEL_DEFAULT_ENDPOINT
+    let c2 = TelConfig { enabled: true, endpoint: "https://example.test".clone() }
+    assert tel_endpoint(c2) == "https://example.test"
+}
+
+test "telemetry JSON round trips" {
+    let c = TelConfig { enabled: true, endpoint: "".clone() }
+    let back = std.json.decode<TelConfig>(std.json.encode(c)) ?? TelConfig {}
+    assert back.enabled
+    assert back.endpoint == ""
+}
+
+test "heartbeat opt-in is gated by env" {
+    provide { std.sys.Env.Test } {
+        assert !hb_enabled()
+        std.sys.Env.Test.set("NOWIFI_ENABLE_HEARTBEAT", "1")
+        assert hb_enabled()
+        std.sys.Env.Test.set("DO_NOT_TRACK", "1")
+        assert !hb_enabled()
+        std.sys.Env.Test.unset("DO_NOT_TRACK")
+        std.sys.Env.Test.set("NOWIFI_ENABLE_HEARTBEAT", "0")
+        assert !hb_enabled()
+    }
+}
+
+test "telemetry event encodes expected keys" {
+    let ev = TelEvent { technique: "ipv6_bypass".clone(), success: true, provider: "aruba".clone(), duration_ms: 12, version: "0.1.0".clone(), os_arch: "darwin/arm64".clone() }
+    let js = std.json.encode(ev)
+    assert js.contains("\"technique\":\"ipv6_bypass\"")
+    assert js.contains("\"success\":true")
+    assert js.contains("\"os_arch\":\"darwin/arm64\"")
+}

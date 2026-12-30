@@ -1,0 +1,233 @@
+// Wi-Fi security grading: each nearby network gets a 0-100 score, an A-F
+// letter grade, and specific findings (same deductions as upstream nowifi).
+namespace nowifi
+
+@derive(std.Json)
+pub struct ScoreFinding {
+    Severity: str
+    Title: str
+    Description: str
+    Remediation: str
+}
+
+@derive(std.Json)
+pub struct NetScore {
+    SSID: str
+    BSSID: str
+    Channel: u64
+    Signal: i64
+    Security: str
+    WPS: bool
+    Grade: str
+    Score: i64
+    Findings: Vec<ScoreFinding>
+    ClientCount: u64
+    PortalType: str
+    Timestamp: str
+}
+
+@derive(std.Json)
+pub struct ScoreSummary {
+    TotalNetworks: u64
+    GradeA: u64
+    GradeB: u64
+    GradeC: u64
+    GradeD: u64
+    GradeF: u64
+    CriticalFindings: u64
+    HighFindings: u64
+    MediumFindings: u64
+    WorstNetwork: str
+    BestNetwork: str
+}
+
+@derive(std.Json)
+pub struct ScoreReport {
+    Timestamp: str
+    Interface: str
+    Location: str
+    Networks: Vec<NetScore>
+    Summary: ScoreSummary
+}
+
+@derive(std.Json)
+pub struct ScoreEnvelope {
+    connected: Option<NetScore>
+    report: ScoreReport
+}
+
+pub fn score_grade(score: i64) -> str {
+    if score >= 90 { "A" } else if score >= 75 { "B" } else if score >= 60 { "C" } else if score >= 40 { "D" } else { "F" }
+}
+
+/// Score one scanned network. `ts` is the report timestamp (RFC 3339).
+pub fn score_network(n: ScannedNet, ts: str) -> NetScore {
+    let score: i64 = 100
+    let findings: Vec<ScoreFinding> = []
+    let sec = n.security.clone()
+    if sec == "Open" || sec.is_empty() {
+        score -= 50
+        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "No encryption".clone(), Description: "Network transmits all data in cleartext. Anyone nearby can intercept traffic.".clone(), Remediation: "Enable WPA3-Personal or WPA2-Personal with a strong passphrase.".clone() })
+    } else if sec.contains("WEP") {
+        score -= 45
+        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "WEP encryption (broken)".clone(), Description: "WEP can be cracked in minutes. Equivalent to no encryption.".clone(), Remediation: "Upgrade to WPA3-Personal or WPA2-Personal immediately.".clone() })
+    } else if sec == "WPA" {
+        score -= 40
+        findings.push(ScoreFinding { Severity: "critical".clone(), Title: "WPA (TKIP) — deprecated and vulnerable".clone(), Description: "WPA1/TKIP was deprecated in 2012 and banned from Wi-Fi Alliance certification in 2020. Vulnerable to TKIP MIC attacks (Beck-Tews), RC4 keystream reuse, and PMKID capture.".clone(), Remediation: "Upgrade firmware to WPA2-AES/CCMP or WPA3. Disable TKIP mode.".clone() })
+    } else if sec.contains("WPA2") && !sec.contains("Enterprise") {
+        score -= 5
+        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA2-Personal (adequate)".clone(), Description: "Standard encryption. Vulnerable to offline dictionary attacks on weak passwords.".clone(), Remediation: "Consider upgrading to WPA3. Use a strong passphrase (12+ random characters).".clone() })
+    } else if sec.contains("WPA3") {
+        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA3 encryption (strong)".clone(), Description: "Current best standard. Resistant to offline dictionary attacks.".clone(), Remediation: "None needed. Ensure SAE transition mode is disabled if not needed.".clone() })
+    } else if sec.contains("Enterprise") {
+        findings.push(ScoreFinding { Severity: "info".clone(), Title: "WPA2/3-Enterprise (strong)".clone(), Description: "Per-user authentication via RADIUS. Strong when properly configured.".clone(), Remediation: "Ensure RADIUS certificate validation is enforced on all clients.".clone() })
+    }
+    if n.wps {
+        score -= 25
+        findings.push(ScoreFinding { Severity: "high".clone(), Title: "WPS enabled".clone(), Description: "WiFi Protected Setup is vulnerable to Pixie-Dust attack (~30% of APs) and PIN brute force.".clone(), Remediation: "Disable WPS in router settings.".clone() })
+    }
+    if (sec == "Open" || sec.is_empty()) && n.portal_likely {
+        score -= 10
+        findings.push(ScoreFinding { Severity: "high".clone(), Title: "Captive portal on open network".clone(), Description: "Captive portal provides access control but NOT encryption. All post-auth traffic is unencrypted.".clone(), Remediation: "Implement WPA2/3 with portal (Passpoint/Hotspot 2.0).".clone() })
+    }
+    if sec == "Open" || n.portal_likely {
+        findings.push(ScoreFinding { Severity: "medium".clone(), Title: "Client isolation unknown".clone(), Description: "Cannot verify client isolation without connecting. If disabled, devices on this network can attack each other.".clone(), Remediation: "Enable AP isolation / Private VLAN on all guest networks.".clone() })
+    }
+    if n.signal > -50 {
+        findings.push(ScoreFinding { Severity: "info".clone(), Title: "Strong signal (close proximity)".clone(), Description: "Signal: ${n.signal} dBm. Attacker within ~10m range.".clone(), Remediation: "Reduce transmit power if network doesn't need wide coverage.".clone() })
+    }
+    if n.ssid.is_empty() || n.ssid == "<hidden>" {
+        findings.push(ScoreFinding { Severity: "low".clone(), Title: "Hidden SSID".clone(), Description: "SSID is hidden but easily discovered via probe requests. Provides zero security benefit.".clone(), Remediation: "Unhide the SSID.".clone() })
+    }
+    if score < 0 { score = 0 }
+    NetScore {
+        SSID: n.ssid.clone(), BSSID: n.bssid.clone(), Channel: n.channel, Signal: n.signal,
+        Security: sec, WPS: n.wps, Grade: score_grade(score), Score: score, Findings: findings,
+        ClientCount: n.clients, PortalType: "", Timestamp: ts.clone(),
+    }
+}
+
+pub fn score_summary(nets: Vec<NetScore>) -> ScoreSummary {
+    let s = ScoreSummary { TotalNetworks: nets.len(), GradeA: 0, GradeB: 0, GradeC: 0, GradeD: 0, GradeF: 0, CriticalFindings: 0, HighFindings: 0, MediumFindings: 0, WorstNetwork: "", BestNetwork: "" }
+    let worst: i64 = 1000
+    let best: i64 = -1
+    for n in nets {
+        match n.Grade {
+            "A" => s.GradeA += 1,
+            "B" => s.GradeB += 1,
+            "C" => s.GradeC += 1,
+            "D" => s.GradeD += 1,
+            _ => s.GradeF += 1,
+        }
+        for f in n.Findings {
+            if f.Severity == "critical" { s.CriticalFindings += 1 }
+            else if f.Severity == "high" { s.HighFindings += 1 }
+            else if f.Severity == "medium" { s.MediumFindings += 1 }
+        }
+        if n.Score < worst { worst = n.Score; s.WorstNetwork = n.SSID.clone() }
+        if n.Score > best { best = n.Score; s.BestNetwork = n.SSID.clone() }
+    }
+    s
+}
+
+/// Scan and grade every nearby network (worst first, like upstream).
+pub fn score_all(iface: str) -> ScoreEnvelope needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ts = u_now_rfc3339()
+    let nets = wifi_scan()
+    let scored: Vec<NetScore> = []
+    for n in nets {
+        scored.push(score_network(n, ts.clone()))
+    }
+    // Sort by score ascending (worst first).
+    let sorted: Vec<NetScore> = []
+    let used = Vec.filled(scored.len(), false)
+    let count = scored.len()
+    for _ in 0..count {
+        let pick: u64 = U_MAX
+        let best: i64 = 1000
+        for i in 0..scored.len() {
+            if !used[i] && scored[i].Score < best {
+                best = scored[i].Score
+                pick = i
+            }
+        }
+        if pick != U_MAX {
+            used.items.set(pick, true)
+            sorted.push(scored[pick].clone())
+        }
+    }
+    let report = ScoreReport { Timestamp: ts.clone(), Interface: iface.clone(), Location: "", Networks: sorted.clone(), Summary: score_summary(sorted) }
+    let conn: Option<NetScore> = .None
+    for n in sorted {
+        if n.SSID == wifi_network_name(wifi_info(iface)) && !n.SSID.is_empty() {
+            conn = .Some(n.clone())
+        }
+    }
+    ScoreEnvelope { connected: conn, report }
+}
+
+test "grades follow upstream thresholds" {
+    assert score_grade(100) == "A"
+    assert score_grade(90) == "A"
+    assert score_grade(89) == "B"
+    assert score_grade(75) == "B"
+    assert score_grade(74) == "C"
+    assert score_grade(60) == "C"
+    assert score_grade(59) == "D"
+    assert score_grade(40) == "D"
+    assert score_grade(39) == "F"
+}
+
+fn test_net(sec: str, signal: i64) -> ScannedNet {
+    ScannedNet { ssid: "Test".clone(), bssid: "aa:bb:cc:dd:ee:ff".clone(), channel: 36, signal, security: sec.clone(), wps: false, clients: 0, portal_likely: false }
+}
+
+test "open network loses 50 points and gets critical finding" {
+    let s = score_network(test_net("Open", -60), "2026-01-01T00:00:00Z")
+    assert s.Score == 50
+    assert s.Grade == "D"
+    let crit: u64 = 0
+    for f in s.Findings {
+        if f.Severity == "critical" { crit += 1 }
+    }
+    assert crit == 1
+}
+
+test "wpa3 network scores 100 and strong signal is noted" {
+    let s = score_network(test_net("WPA3", -45), "2026-01-01T00:00:00Z")
+    assert s.Score == 100
+    assert s.Grade == "A"
+    let strong = false
+    for f in s.Findings {
+        if f.Title == "Strong signal (close proximity)" { strong = true }
+    }
+    assert strong
+}
+
+test "wpa2 loses 5, wps loses 25" {
+    let s = score_network(test_net("WPA2", -70), "t")
+    assert s.Score == 95
+    let n = test_net("WPA2", -70)
+    n.wps = true
+    let s2 = score_network(n, "t")
+    assert s2.Score == 70
+    assert s2.Grade == "C"
+}
+
+test "summary counts grades and findings" {
+    let a = score_network(test_net("WPA3", -70), "t")
+    let f = score_network(test_net("Open", -70), "t")
+    let sum = score_summary([a, f])
+    assert sum.TotalNetworks == 2
+    assert sum.GradeA == 1
+    assert sum.GradeD == 1
+    assert sum.CriticalFindings == 1
+    assert sum.WorstNetwork == "Test"
+}
+
+test "score envelope encodes connected as null when absent" {
+    let env = ScoreEnvelope { connected: .None, report: ScoreReport { Timestamp: "t".clone(), Interface: "en1".clone(), Location: "".clone(), Networks: [], Summary: score_summary([]) } }
+    let js = std.json.encode(env)
+    assert js.contains("\"connected\":null")
+    assert js.contains("\"TotalNetworks\":0")
+}

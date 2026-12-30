@@ -1,0 +1,275 @@
+// Read-only forensic capture and passive network recon. Nothing here changes
+// network state or uploads anything.
+namespace nowifi
+
+@derive(std.Json)
+pub struct FxSignal {
+    is_open: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct FxPort {
+    port: u64
+    protocol: str
+    is_open: bool
+    service: str
+    details: str
+}
+
+@derive(std.Json)
+pub struct FxWl {
+    domain: str
+    is_open: bool
+    status_code: u16
+    redirected: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct FxTopo {
+    client_subnet: str
+    gateway_ip: str
+    is_cross_subnet: bool
+    details: str
+}
+
+@derive(std.Json)
+pub struct FxHole {
+    technique: str
+    severity: str
+    detail: str
+}
+
+@derive(std.Json)
+pub struct FxRaw {
+    dns: FxSignal
+    ipv6: FxSignal
+    open_ports: Vec<FxPort>
+    quic: FxPort
+    ntp: FxPort
+    icmp: FxSignal
+    doh: FxPort
+    whitelists: Vec<FxWl>
+    cloudflare: FxSignal
+    self_mac: str
+    topology: FxTopo
+    limitations: Vec<str>
+}
+
+@derive(std.Json)
+pub struct FxReport {
+    ts: str
+    provider: str
+    iface: str
+    gw: str
+    holes: Vec<FxHole>
+    raw: FxRaw
+}
+
+pub fn fx_signal(s: SignalResult) -> FxSignal {
+    FxSignal { is_open: s.open, details: s.details.clone() }
+}
+
+pub fn fx_port(p: PortResult) -> FxPort {
+    FxPort { port: p.port, protocol: p.protocol.clone(), is_open: p.open, service: p.service.clone(), details: p.details.clone() }
+}
+
+pub fn fx_wl(w: WhitelistResult) -> FxWl {
+    FxWl { domain: w.domain.clone(), is_open: w.open, status_code: w.status_code, redirected: w.redirected, details: w.details.clone() }
+}
+
+/// Derive ranked "holes" from raw probe results (same technique ids as upstream).
+pub fn fx_holes(probes: ProbeResults) -> Vec<FxHole> {
+    let holes: Vec<FxHole> = []
+    let p53 = false
+    let p443 = false
+    for p in probes.open_ports {
+        if p.open && p.port == 53 { p53 = true }
+        if p.open && p.port == 443 { p443 = true }
+    }
+    if p53 { holes.push(FxHole { technique: "tcp53_tunnel".clone(), severity: "HIGH".clone(), detail: "TCP/53 egress open — chisel/ssh over :53".clone() }) }
+    if probes.dns.open {
+        // Report each resolver that answered (the details name them).
+        if probes.dns.details.contains("Cloudflare") { holes.push(FxHole { technique: "dns_tunnel".clone(), severity: "HIGH".clone(), detail: "resolver 1.1.1.1 returns external A records — full recursion = DNS tunnel works".clone() }) }
+        if probes.dns.details.contains("Google") { holes.push(FxHole { technique: "dns_tunnel".clone(), severity: "HIGH".clone(), detail: "resolver 8.8.8.8 returns external A records — full recursion = DNS tunnel works".clone() }) }
+        if probes.dns.details.contains("Quad9") { holes.push(FxHole { technique: "dns_tunnel".clone(), severity: "HIGH".clone(), detail: "resolver 9.9.9.9 returns external A records — full recursion = DNS tunnel works".clone() }) }
+    }
+    if probes.doh.open { holes.push(FxHole { technique: "doh_tunnel".clone(), severity: "HIGH".clone(), detail: "DoH endpoint reachable + answers — DoH tunnel / cloudflared works".clone() }) }
+    if probes.icmp.open { holes.push(FxHole { technique: "icmp_tunnel".clone(), severity: "HIGH".clone(), detail: "ICMP echo reaches the internet — ptunnel-ng covert channel".clone() }) }
+    if p443 { holes.push(FxHole { technique: "tcp443_tunnel".clone(), severity: "MED".clone(), detail: "TCP/443 egress open to non-allowlisted IP — wstunnel/chisel/openvpn over :443".clone() }) }
+    if probes.ntp.open { holes.push(FxHole { technique: "ntp_tunnel".clone(), severity: "MED".clone(), detail: "UDP/123 (NTP) reaches the internet — covert channel".clone() }) }
+    for w in probes.whitelists {
+        if w.open {
+            holes.push(FxHole { technique: "domain_front".clone(), severity: "MED".clone(), detail: "allowlisted host ${w.domain} returns ${w.status_code} — SNI/domain-fronting hop candidate".clone() })
+        }
+    }
+    holes.push(FxHole { technique: "mac_rotate".clone(), severity: "MED".clone(), detail: "if quota is per-MAC, a fresh random MAC resets it".clone() })
+    holes
+}
+
+/// Collect a read-only forensic report.
+pub fn fx_collect(iface: str) -> FxReport needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env } {
+    let probes = probe_all(iface, true)
+    let gw = wifi_gateway()
+    let ip = wifi_local_ip(iface)
+    let topo_details = "Insufficient data for topology analysis"
+    if !ip.is_empty() && !gw.is_empty() { topo_details = "local ${ip}, gateway ${gw}" }
+    let raw = FxRaw {
+        dns: fx_signal(probes.dns.clone()),
+        ipv6: fx_signal(probes.ipv6.clone()),
+        open_ports: [],
+        quic: fx_port(probes.quic.clone()),
+        ntp: fx_port(probes.ntp.clone()),
+        icmp: fx_signal(probes.icmp.clone()),
+        doh: fx_port(probes.doh.clone()),
+        whitelists: [],
+        cloudflare: fx_signal(probes.cloudflare.clone()),
+        self_mac: wifi_current_mac(iface),
+        topology: FxTopo { client_subnet: ip.clone(), gateway_ip: gw.clone(), is_cross_subnet: false, details: topo_details.clone() },
+        limitations: ["neighbor set limited to existing ARP cache (no active subnet sweep — read-only)".clone()],
+    }
+    for p in probes.open_ports { raw.open_ports.push(fx_port(p)) }
+    for w in probes.whitelists { raw.whitelists.push(fx_wl(w)) }
+    let holes = fx_holes(probes)
+    FxReport { ts: u_now_compact(), provider: "unknown".clone(), iface: iface.clone(), gw, holes, raw }
+}
+
+/// Render the forensic report as text (sections 1-8).
+pub fn fx_text(r: FxReport) -> str {
+    let out = ""
+    out.push("# nowifi captive forensics — ${r.ts}\n")
+    out.push("# iface=${r.iface} gw=${r.gw} provider=${r.provider} self_mac=${r.raw.self_mac}\n")
+    out.push("# read-only capture: no MAC change, no tunnel, no proxy, no upload\n\n")
+    out.push("===== 1. NETWORK STATE =====\n")
+    out.push("  DNS open: ${r.raw.dns.is_open} — ${r.raw.dns.details}\n")
+    out.push("  IPv6 open: ${r.raw.ipv6.is_open} — ${r.raw.ipv6.details}\n")
+    out.push("  topology: ${r.raw.topology.details}\n\n")
+    out.push("===== 3-7. EGRESS / RECURSION / DoH / ICMP / ALLOWLIST =====\n")
+    for p in r.raw.open_ports {
+        if p.is_open {
+            out.push("  tcp/${p.port} OPEN (${p.service})\n")
+        }
+    }
+    out.push("  QUIC open: ${r.raw.quic.is_open} | NTP open: ${r.raw.ntp.is_open} | DoH open: ${r.raw.doh.is_open} | ICMP open: ${r.raw.icmp.is_open}\n")
+    for w in r.raw.whitelists {
+        out.push("  allow? ${w.domain} -> open=${w.is_open} (${w.status_code}) ${w.details}\n")
+    }
+    out.push("\n===== HOLES FOUND (ranked; each maps to a nowifi technique) =====\n\n")
+    for h in r.holes {
+        out.push("  [${h.severity}] ${h.technique}\n")
+        out.push("       what : ${h.detail}\n\n")
+    }
+    out.push("===== LIMITATIONS =====\n")
+    for l in r.raw.limitations {
+        out.push("  - ${l}\n")
+    }
+    out
+}
+
+/// Lines present in exactly one of two texts (baseline diff).
+pub fn fx_diff(a: str, b: str) -> (Vec<str>, Vec<str>) {
+    let only_a: Vec<str> = []
+    let only_b: Vec<str> = []
+    let al = a.lines()
+    let bl = b.lines()
+    for x in al {
+        let t = "${x.trim()}"
+        if t.is_empty() { continue }
+        if !b.contains(t) { only_a.push(t) }
+    }
+    for x in bl {
+        let t = "${x.trim()}"
+        if t.is_empty() { continue }
+        if !a.contains(t) { only_b.push(t) }
+    }
+    (only_a, only_b)
+}
+
+// ---------------------------------------------------------------------------
+// Recon
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ReconHost { os: str, arch: str }
+@derive(std.Json)
+pub struct ReconNet { interface: str, local_ip: str, mac: str }
+@derive(std.Json)
+pub struct ReconGw { ip: str }
+@derive(std.Json)
+pub struct ReconDns { search_domain: str, resolvers: Vec<str> }
+@derive(std.Json)
+pub struct ReconPortal { url: str, status_code: u16, error: str }
+@derive(std.Json)
+pub struct ReconLatency { target_host: str, min_ms: u64, avg_ms: u64, max_ms: u64, detected_link_type: str, is_starlink: bool }
+@derive(std.Json)
+pub struct ReconProvider { provider: str, confidence: str, reason: str }
+@derive(std.Json)
+pub struct ReconWhitelists { whatsapp: bool, cloudflare_dns: bool, arxiv: bool }
+@derive(std.Json)
+pub struct ReconReport {
+    timestamp: str
+    host: ReconHost
+    network: ReconNet
+    gateway: ReconGw
+    dns: ReconDns
+    portal: ReconPortal
+    latency: ReconLatency
+    provider: ReconProvider
+    whitelists: ReconWhitelists
+}
+
+/// Passive fingerprint of the current network (no active scanning).
+pub fn recon_collect(iface: str) -> ReconReport needs { http.Client, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let gw = wifi_gateway()
+    let portal_url = if gw.is_empty() { "" } else { "http://${gw}" }
+    let p_status: u16 = 0
+    let p_err = ""
+    if !portal_url.is_empty() {
+        let r = http_get(portal_url, "", 4000)
+        if r.ok { p_status = r.status } else { p_err = r.err.clone() }
+    }
+    let (provider, reason) = det_best_vendor(portal_url, "", "", "")
+    let (v, _) = (provider.clone(), reason.clone())
+    let prov = if v.is_empty() { "unknown" } else { v }
+    let reason_text = if prov == "unknown" { "No matching OUI, DNS pattern, HTML marker, or HTTP header" } else { "Matched portal fingerprint" }
+    let wa = http_get("https://web.whatsapp.com", "", 5000)
+    let cf = http_get("https://cloudflare-dns.com/dns-query?name=example.com&type=A", "", 5000)
+    let arx = http_get("https://arxiv.org", "", 5000)
+    ReconReport {
+        timestamp: u_now_rfc3339(),
+        host: ReconHost { os: "darwin".clone(), arch: "arm64".clone() },
+        network: ReconNet { interface: iface.clone(), local_ip: wifi_local_ip(iface), mac: wifi_current_mac(iface) },
+        gateway: ReconGw { ip: gw.clone() },
+        dns: ReconDns { search_domain: wifi_dns_search_domain(), resolvers: wifi_dns_resolvers() },
+        portal: ReconPortal { url: portal_url, status_code: p_status, error: p_err },
+        latency: ReconLatency { target_host: "1.1.1.1".clone(), min_ms: 0, avg_ms: 0, max_ms: 0, detected_link_type: "unknown".clone(), is_starlink: false },
+        provider: ReconProvider { provider: prov, confidence: "unknown".clone(), reason: reason_text.clone() },
+        whitelists: ReconWhitelists { whatsapp: wa.ok && wa.status < 400, cloudflare_dns: cf.ok && cf.status < 500, arxiv: arx.ok && arx.status < 400 },
+    }
+}
+
+test "holes rank tcp53 before dns and domain fronts" {
+    let p = probe_empty()
+    p.dns = SignalResult { open: true, details: "External DNS reachable: Cloudflare, Google".clone() }
+    p.icmp = SignalResult { open: true, details: "ICMP open".clone() }
+    p.open_ports = [PortResult { port: 53, protocol: "tcp".clone(), open: true, service: "DNS".clone(), details: "".clone() }, PortResult { port: 443, protocol: "tcp".clone(), open: true, service: "HTTPS".clone(), details: "".clone() }]
+    p.whitelists = [WhitelistResult { domain: "stripe.com".clone(), open: true, status_code: 200, redirected: false, details: "".clone() }]
+    let holes = fx_holes(p)
+    assert holes.len() == 7
+    assert holes[0].technique == "tcp53_tunnel"
+    assert holes[0].severity == "HIGH"
+    assert holes[1].technique == "dns_tunnel"
+    assert holes[2].technique == "dns_tunnel"
+    assert holes[3].technique == "icmp_tunnel"
+    assert holes[4].technique == "tcp443_tunnel"
+    assert holes[5].technique == "domain_front"
+    assert holes[5].detail.contains("stripe.com")
+    assert holes[6].technique == "mac_rotate"
+}
+
+test "diff lists unique lines on each side" {
+    let (a, b) = fx_diff("x\ny\n", "y\nz\n")
+    assert a.len() == 1 && a[0] == "x"
+    assert b.len() == 1 && b[0] == "z"
+}

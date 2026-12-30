@@ -1,0 +1,268 @@
+// nowifi — a dependencyless captive-portal bypass & Wi-Fi security tool,
+// written in Blood, shipped as one macOS arm64 binary.
+namespace nowifi
+
+pub fn help_text() -> str {
+    let t = ""
+    t.push("nowifi — WiFi security assessment tool for authorized use.\n\n")
+    t.push("Start with: nowifi diagnose   (read-only)\n")
+    t.push("Then run:   sudo nowifi\n")
+    t.push("Optional guided setup: nowifi setup --wizard\n")
+    t.push("Detects the portal, probes for leaks, and tries up to 39 portal bypass techniques.\n")
+    t.push("Active attempts show side effects and require approval.\n")
+    t.push("Ctrl+C stops the run and restores the network changes it made.\n\n")
+    t.push("47 techniques overall (see `nowifi techniques`):\n")
+    t.push("  Portal bypass (39): nowifi\n")
+    t.push("  WPA cracking (4):   nowifi crack\n")
+    t.push("  Smart cracking (4): nowifi crack\n\n")
+    t.push("Before going offline, run `nowifi setup` and `nowifi tools -d`.\n")
+    t.push("Server options are listed by `nowifi server flags`.\n\n")
+    t.push("Usage:\n  nowifi [flags]\n  nowifi [command]\n\n")
+    t.push("Assess a network:\n")
+    t.push("  diagnose    Read-only network security assessment\n")
+    t.push("  forensics   Capture a portable, read-only diagnostic package (offline analysis)\n")
+    t.push("  recon       Passively fingerprint the current network (for contributing provider profiles)\n")
+    t.push("  scan        Scan nearby WiFi networks\n")
+    t.push("  score       Security score all nearby WiFi networks (A-F grade)\n\n")
+    t.push("Connect and recover:\n")
+    t.push("  crack       Crack WPA/WPA2 passwords\n")
+    t.push("  history     Show past sessions\n")
+    t.push("  portal      Save or forget portal credentials for automatic re-login\n")
+    t.push("  report      Review and submit queued unsolved-network forensic reports\n")
+    t.push("  reset       Reset network to clean state after a crash or forced kill\n")
+    t.push("  status      Show whether you are connected and what to do next\n")
+    t.push("  watch       Maintain persistent access -- auto-reconnect on session expiry\n\n")
+    t.push("Set up:\n")
+    t.push("  config      View and edit saved nowifi defaults\n")
+    t.push("  doctor      Check system health and diagnose common issues\n")
+    t.push("  preflight   Check offline readiness without contacting the network\n")
+    t.push("  privilege   Manage the narrowly scoped macOS privileged helper\n")
+    t.push("  server      Manage tunnel server infrastructure\n")
+    t.push("  setup       Interactive first-time setup wizard\n")
+    t.push("  techniques  List portal techniques and what each one needs\n")
+    t.push("  tools       List optional external tools and their install status\n")
+    t.push("  update      Update nowifi to the latest release\n\n")
+    t.push("Other:\n")
+    t.push("  ecosystem   Show complementary tools for deeper WiFi assessment\n")
+    t.push("  menubar     Launch the web dashboard (macOS menubar equivalent)\n")
+    t.push("  telemetry   Manage anonymous opt-in telemetry\n")
+    t.push("  ui          Launch the web dashboard\n\n")
+    t.push("Flags:\n")
+    t.push("      --accept-terms           Allow automatic acceptance of network terms after a first-run acknowledgement\n")
+    t.push("      --allow-affects-others   Alias for --allow-disruption\n")
+    t.push("      --allow-disruption       Allow methods that may interrupt other clients or trigger active defenses\n")
+    t.push("      --approve-all            Pre-approve all selected active attempts after displaying their side effects\n")
+    t.push("  -y, --auto                   Automatically select feasible bypasses after probing (default; --auto=false to choose interactively)\n")
+    t.push("      --auto-register          Allow automatic registration on free portals without verification\n")
+    t.push("      --dry-run                Read-only diagnosis listing feasible techniques (same as nowifi diagnose)\n")
+    t.push("      --fast                   Skip stealth delays\n")
+    t.push("  -h, --help                   help for nowifi\n")
+    t.push("  -i, --interface string       Network interface (default: saved or detected Wi-Fi interface)\n")
+    t.push("      --json                   Print the --probe-only or --dry-run report as JSON\n")
+    t.push("      --plain                  Use plain text output without color\n")
+    t.push("  -p, --probe-only             Read-only diagnosis (same as nowifi diagnose)\n")
+    t.push("  -q, --quiet                  Print only the outcome\n")
+    t.push("      --stealth                Randomized probe timing (default)\n")
+    t.push("  -t, --tunnel-server string   Chisel tunnel endpoint URL\n")
+    t.push("  -V, --verbose                Print detailed progress\n")
+    t.push("  -v, --version                version for nowifi\n")
+    t
+}
+
+/// Parse args of a command that takes a subcommand ("config list"): the first
+/// non-flag token becomes `sub`.
+pub fn sub_parse(args: Vec<str>, short_values: str) -> Parsed {
+    let all: Vec<str> = ["_".clone()]
+    for a in args { all.push(a.clone()) }
+    cli_parse(all, short_values)
+}
+
+fn sub_args(args: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Dispatch one parsed command. `cfg` already has server flags applied.
+pub fn dispatch(cmd: str, args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Host, http.Client } {
+    if cmd == "status" {
+        return cmd_status(cli_parse(args, "".clone()), cfg)
+    }
+    if cmd == "diagnose" {
+        return cmd_diagnose(cli_parse(args, "fo".clone()), cfg)
+    }
+    if cmd == "techniques" {
+        return cmd_techniques()
+    }
+    if cmd == "scan" {
+        return cmd_scan(cli_parse(args, "".clone()))
+    }
+    if cmd == "score" {
+        return cmd_score(cli_parse(args, "fo".clone()), cfg)
+    }
+    if cmd == "forensics" {
+        return cmd_forensics(cli_parse(args, "fo".clone()), cfg)
+    }
+    if cmd == "recon" {
+        return cmd_recon(cli_parse(args, "o".clone()), cfg)
+    }
+    if cmd == "history" {
+        return cmd_history(sub_parse(args, "".clone()))
+    }
+    if cmd == "config" {
+        return cmd_config(sub_parse(args, "".clone()))
+    }
+    if cmd == "portal" {
+        let p = sub_parse(args, "i".clone())
+        let iface = cmd_iface(p.clone(), cfg)
+        return cmd_portal(p, iface)
+    }
+    if cmd == "telemetry" {
+        return cmd_telemetry(sub_parse(args, "".clone()))
+    }
+    if cmd == "doctor" {
+        let p = cli_parse(args, "i".clone())
+        let iface = cmd_iface(p.clone(), cfg)
+        return cmd_doctor(p, iface)
+    }
+    if cmd == "preflight" {
+        let p = cli_parse(args, "i".clone())
+        let iface = cmd_iface(p.clone(), cfg)
+        return cmd_preflight(p, cfg, iface)
+    }
+    if cmd == "tools" {
+        return cmd_tools(sub_parse(args, "".clone()))
+    }
+    if cmd == "ecosystem" {
+        return cmd_ecosystem()
+    }
+    if cmd == "server" {
+        let p = sub_parse(args, "p".clone())
+        let iface = cmd_iface(p.clone(), cfg.clone())
+        return cmd_server(p, cfg, iface)
+    }
+    if cmd == "report" {
+        return cmd_report(sub_parse(args, "".clone()))
+    }
+    if cmd == "watch" {
+        let p = cli_parse(args, "i".clone())
+        return cmd_watch(p, cfg)
+    }
+    if cmd == "reset" {
+        return cmd_reset()
+    }
+    if cmd == "setup" {
+        return cmd_setup(cli_parse(args, "".clone()), cfg)
+    }
+    if cmd == "update" {
+        return cmd_update(cli_parse(args, "".clone()))
+    }
+    if cmd == "ui" || cmd == "menubar" {
+        return cmd_ui(cli_parse(args, "".clone()))
+    }
+    if cmd == "crack" {
+        let p = cli_parse(args, "tw".clone())
+        return cmd_crack(p, cfg)
+    }
+    if cmd == "privilege" {
+        return cmd_privilege(sub_parse(args, "".clone()))
+    }
+    if cmd == "version" {
+        outln(version_line())
+        return 0
+    }
+    if cmd == "help" {
+        out(help_text())
+        return 0
+    }
+    if cmd == "completion" {
+        outln("Shell completion is built into the single binary: run `nowifi help` for the command list.")
+        return 0
+    }
+    if cmd == "helper" {
+        outln("nowifi helper: the Blood build runs privileged operations directly under `sudo nowifi`; no daemon is required.")
+        return 0
+    }
+    errln("Error: unknown command '${cmd}' for 'nowifi'")
+    errln("Run 'nowifi --help' for usage.")
+    1
+}
+
+/// Entry: parse argv, load config, dispatch.
+pub fn run_cli() -> u8 needs { std.sys.Host, http.Client } {
+    let _ = hb_maybe_send()
+    let args = std.os.args()
+    if args.len() == 0 {
+        let p = cli_parse([], "itdo".clone())
+        let cfg = cfg_load()
+        if cmd_apply_flags(mut cfg, p.clone()) { let _ = cfg_save(cfg.clone()) }
+        return cmd_audit(p, cfg)
+    }
+    let first = args[0].clone()
+    if first == "--version" || first == "-v" || first == "version" {
+        outln(version_line())
+        return 0
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        out(help_text())
+        return 0
+    }
+    // A leading flag means the root command (`nowifi --json`, `nowifi -p`, `nowifi -t URL`).
+    if first.starts_with("-") {
+        let p = cli_parse(args.clone(), "itdo".clone())
+        let cfg = cfg_load()
+        if cmd_apply_flags(mut cfg, p.clone()) { let _ = cfg_save(cfg.clone()) }
+        if cli_bool(p.clone(), "probe-only") || cli_alias_bool(p.clone(), "probe-only", "p") || cli_bool(p.clone(), "dry-run") {
+            return cmd_diagnose(p, cfg)
+        }
+        return cmd_audit(p, cfg)
+    }
+    let cmd = first
+    let rest = sub_args(args.clone(), 1)
+    let cfg = cfg_load()
+    // Persist server flags passed on the root command only.
+    if cmd == "server" || cmd == "diagnose" || cmd == "status" || cmd == "watch" || cmd == "setup" || cmd == "preflight" || cmd == "doctor" {
+        // handled below; root flags are persisted in run_cli_root
+    }
+    if cmd == "config" || cmd == "telemetry" || cmd == "techniques" || cmd == "ecosystem" || cmd == "tools" || cmd == "history" || cmd == "report" || cmd == "reset" || cmd == "update" || cmd == "privilege" || cmd == "version" || cmd == "help" || cmd == "completion" || cmd == "helper" || cmd == "ui" || cmd == "menubar" || cmd == "crack" || cmd == "scan" || cmd == "score" || cmd == "forensics" || cmd == "recon" || cmd == "portal" || cmd == "server" || cmd == "doctor" || cmd == "preflight" || cmd == "setup" || cmd == "watch" || cmd == "diagnose" || cmd == "status" {
+        return dispatch(cmd, rest, cfg)
+    }
+    let _ = rest
+    errln("Error: unknown command '${cmd}' for 'nowifi'")
+    errln("Run 'nowifi --help' for usage.")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let netcfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, crypto.awslc.Sys, crypto.awslc.Live, http.ClientFetch(netcfg) } {
+        run_cli()
+    }
+}
+
+test "help mentions every command group" {
+    let h = help_text()
+    assert h.contains("nowifi [command]")
+    assert h.contains("diagnose")
+    assert h.contains("forensics")
+    assert h.contains("crack")
+    assert h.contains("server")
+    assert h.contains("--tunnel-server")
+    assert h.contains("47 techniques overall")
+}
+
+test "version line names the Blood build" {
+    assert version_line().starts_with("nowifi v")
+    assert version_line().contains("(blood)")
+}
+
+test "sub_args slices from an index" {
+    let a = sub_args(["x".clone(), "y".clone(), "z".clone()], 1)
+    assert a.len() == 2
+    assert a[0] == "y"
+    assert a[1] == "z"
+}

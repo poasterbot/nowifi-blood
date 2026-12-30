@@ -1,0 +1,203 @@
+// Built-in tunnel endpoint: a small authenticated HTTP CONNECT proxy written
+// in Blood. Run it on any machine with a public address, then use it behind
+// a captive portal with `nowifi --upstream-proxy http://host:8080` (the
+// system web + HTTPS proxies are pointed at it and restored on exit).
+namespace nowifi
+
+/// Relay bytes both ways between two connected sockets until either closes.
+fn srv_relay(a: std.os.Fd, b: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try { std.sys.Net.set_nonblocking(a, true)?; true } catch { _ => false }
+    let _ = try { std.sys.Net.set_nonblocking(b, true)?; true } catch { _ => false }
+    let buf = std.bytes.Bytes.new()
+    let last: u64 = std.sys.Clock.now()
+    let total: u64 = 0
+    loop {
+        let moved = false
+        let ra = try { std.sys.Net.readable(a)? } catch { _ => 0 }
+        if ra > 0 {
+            let n = try { std.sys.Net.recv_upto(a, mut buf, 16384)? } catch { _ => 0 }
+            if n == 0 { break }
+            let ok = try { std.sys.Net.send(b, buf.view_of())?; true } catch { _ => false }
+            if !ok { break }
+            buf.clear()
+            moved = true
+            total += n
+        }
+        let rb = try { std.sys.Net.readable(b)? } catch { _ => 0 }
+        if rb > 0 {
+            let n = try { std.sys.Net.recv_upto(b, mut buf, 16384)? } catch { _ => 0 }
+            if n == 0 { break }
+            let ok = try { std.sys.Net.send(a, buf.view_of())?; true } catch { _ => false }
+            if !ok { break }
+            buf.clear()
+            moved = true
+            total += n
+        }
+        if moved {
+            last = std.sys.Clock.now()
+        } else {
+            if std.sys.Clock.now() - last > 60_000_000_000 { break }
+            std.time.sleep(std.time.millis(4))
+        }
+    }
+    let _ = total
+}
+
+fn srv_respond(client: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let msg = "HTTP/1.1 ${status}\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = net_tcp_send(client, msg)
+}
+
+/// Handle one proxy client: CONNECT tunneling and absolute-URI GET forwarding.
+fn srv_handle(client: std.os.Fd, token: str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let req = net_tcp_read_headers(client, 5000)
+    if req.is_empty() { return }
+    let line = req.lines().get(0) ?? ""
+    if line.starts_with("CONNECT ") {
+        let rest = u_after(line, "CONNECT ")
+        let target = u_before(rest, " ")
+        let host = u_before(target, ":")
+        let port = u_u64_or(u_after(target, ":"), 443).to_u16()
+        if !token.is_empty() {
+            let lower = std.text.ascii_lower_str(req)
+            let want = "bearer ${std.text.ascii_lower_str(token)}"
+            let want2 = "x-nowifi-token: ${std.text.ascii_lower_str(token)}"
+            if !lower.contains(want) && !lower.contains(want2) {
+                srv_respond(client, "407 Proxy Authentication Required", "proxy token required\n")
+                return
+            }
+        }
+        if net_tcp_fd(host, port, 6000) is .Some(up) {
+            defer std.sys.Net.close_quiet(move up)
+            if net_tcp_send(client, "HTTP/1.1 200 Connection Established\r\n\r\n") {
+                srv_relay(client, up)
+            }
+        } else {
+            srv_respond(client, "502 Bad Gateway", "upstream connect failed\n")
+        }
+        return
+    }
+    // Plain HTTP proxy request: GET http://host/path HTTP/1.1
+    let parts = line.split(" ")
+    if parts.len() >= 3 && parts[0] == "GET" && parts[1].starts_with("http://") {
+        let url = parts[1].clone()
+        let rest = u_after(url, "://")
+        let hostport = u_before(rest, "/")
+        let path = "/${u_after(rest, "/")}"
+        let host = u_before(hostport, ":")
+        let port = if hostport.contains(":") { u_u64_or(u_after(hostport, ":"), 80).to_u16() } else { 80 }
+        if net_tcp_fd(host, port, 6000) is .Some(up) {
+            defer std.sys.Net.close_quiet(move up)
+            let _ = net_tcp_send(up, "GET ${path} HTTP/1.1\r\nHost: ${hostport}\r\nConnection: close\r\n\r\n")
+            srv_relay(client, up)
+        } else {
+            srv_respond(client, "502 Bad Gateway", "upstream connect failed\n")
+        }
+        return
+    }
+    srv_respond(client, "400 Bad Request", "nowifi tunnel proxy: use CONNECT host:port\n")
+}
+
+/// Run the HTTP CONNECT proxy on `addr` ("host:port") until the process exits.
+pub fn srv_listen(addr: str, token: str) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let host = u_before(addr, ":")
+    let port = u_u64_or(u_after(addr, ":"), 8080)
+    if port == 0 || port > 65535 {
+        out("nowifi server listen: invalid port in ${addr}\n")
+        return 1
+    }
+    let bind_addr = if host.is_empty() || host == "0.0.0.0" {
+        std.sys.SocketAddr.unspecified(port.to_u16())
+    } else if host == "localhost" {
+        std.sys.SocketAddr.localhost(port.to_u16())
+    } else {
+        try { std.sys.SocketAddr.parse_ip(host.clone(), port.to_u16())? } catch {
+            _ => { out("nowifi server listen: invalid bind address ${addr}\n"); return 1 }
+        }
+    }
+    let listener = try { std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None })? } catch {
+        _ => { out("nowifi server listen: cannot bind ${addr}\n"); return 1 }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    if token.is_empty() {
+        out("nowifi tunnel proxy listening on ${addr} (no token)\n")
+    } else {
+        out("nowifi tunnel proxy listening on ${addr} (token required)\n")
+    }
+    out("Use it behind a portal:  sudo nowifi --upstream-proxy http://<this-host>:${port}\n")
+    loop {
+        if srv_accept(listener) is .Some(client) {
+            srv_handle(client, token.clone())
+            std.sys.Net.close_quiet(move client)
+        }
+        if token.len() > 100_000_000 { break }
+    }
+    0
+}
+
+fn srv_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let c = try { std.sys.Net.accept(listener)? } catch { _ => return .None }
+    .Some(c)
+}
+
+/// Text for `nowifi server info`.
+pub fn srv_info_text() -> str {
+    let out = ""
+    let no: Vec<Tech> = []
+    let yes: Vec<Tech> = []
+    for t in tech_portal() {
+        if t.requires_server { yes.push(t.clone()) } else { no.push(t.clone()) }
+    }
+    out.push("\nnowifi — Server Requirements\n\n")
+    out.push("  ${no.len()} techniques need NO server:\n")
+    for t in no { out.push("    o  ${t.name}\n") }
+    out.push("\n  ${yes.len()} techniques NEED a server:\n")
+    for t in yes { out.push("    *  ${t.name}\n") }
+    out
+}
+
+/// Text for `nowifi server flags`.
+pub fn srv_flags_text() -> str {
+    let out = ""
+    out.push("Server options for `nowifi`. Values are saved after they pass validation.\n")
+    let rows: Vec<(str, str)> = [
+        ("--tunnel-server", "Chisel tunnel endpoint URL"),
+        ("--dns-domain", "DNS tunnel domain"),
+        ("--icmp-server", "ICMP tunnel server IP"),
+        ("--cf-workers", "Authenticated Cloudflare Workers proxy URL"),
+        ("--quic-server", "QUIC/Hysteria2 server address"),
+        ("--ntp-server", "NTP tunnel server IP"),
+        ("--vpn-server", "VPN server (host:port) for VPN-on-port-53 technique"),
+        ("--http3-server", "HTTP/3 tunnel server URL or host:port"),
+        ("--doq-server", "DNS-over-QUIC resolver host:port (default: dns.adguard.com:853)"),
+        ("--ws-server", "WebSocket tunnel server URL (wss://...)"),
+        ("--masque-server", "MASQUE proxy URL (https://...)"),
+        ("--wt-server", "WebTransport tunnel server URL (https://...)"),
+        ("--h2-proxy", "HTTP/2 CONNECT proxy URL (https://...)"),
+        ("--sse-server", "SSE relay server URL (https://...)"),
+        ("--grpc-server", "gRPC tunnel server URL (https://...)"),
+        ("--connectip-server", "CONNECT-IP proxy URL (https://...)"),
+        ("--ech-server", "HTTPS URL of ECH-capable bypass proxy"),
+        ("--ech-config-list", "Base64 ECHConfigList from the server's HTTPS DNS RR"),
+        ("--tunnel-token", "Credential for your built-in tunnel server"),
+        ("--tunnel-cert-pin", "SHA-256 fingerprint of your tunnel server certificate"),
+        ("--ssh-server", "SSH endpoint (ssh://[user@]host[:port]) for dynamic SOCKS forwarding"),
+        ("--upstream-proxy", "Upstream HTTP, HTTPS, or SOCKS5 proxy URL"),
+    ]
+    for r in rows {
+        out.push("  ${u_pad_right(r.0, 21)}${r.1}\n")
+    }
+    out
+}
+
+test "server info splits 18 serverless and 21 server techniques" {
+    let t = srv_info_text()
+    assert t.contains("18 techniques need NO server")
+    assert t.contains("21 techniques NEED a server")
+    assert t.contains("IPv6 bypass")
+    assert t.contains("HTTPS tunnel")
+}
+
+test "server flags lists upstream proxy option" {
+    assert srv_flags_text().contains("--upstream-proxy")
+}

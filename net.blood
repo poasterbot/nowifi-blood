@@ -1,0 +1,315 @@
+// Network helpers: HTTP via the Blood http package + AWS-LC TLS, DNS
+// resolution, TCP/UDP probes and ICMP reachability.
+namespace nowifi
+
+pub struct HttpResult {
+    ok: bool
+    status: u16
+    body: str
+    final_url: str
+    server: str
+    via: str
+    err: str
+}
+
+/// HTTP(S) GET following redirects (up to 10). Never fails: errors land in `.err`.
+pub fn http_get(url: str, ua: str, timeout_ms: u64) -> HttpResult needs { http.Client, std.sys.Clock } {
+    let to = http.ClientTimeout { total_ms: timeout_ms }
+    let base = http.ClientRequest.get(url).with_timeout(to)
+    let req = if ua.is_empty() {
+        base
+    } else {
+        try { base.with_header("User-Agent", ua)? } catch { _ => http.ClientRequest.get(url).with_timeout(to) }
+    }
+    let resp = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        e => return HttpResult { ok: false, status: 0, body: "", final_url: url.clone(), server: "", via: "", err: e.describe() }
+    }
+    HttpResult {
+        ok: true,
+        status: resp.status,
+        body: std.text.from_utf8_lossy(resp.body),
+        final_url: resp.url.clone(),
+        server: resp.headers.get("Server") ?? "",
+        via: resp.headers.get("Via") ?? "",
+        err: "",
+    }
+}
+
+/// POST a JSON body; returns the response body (or "" on failure).
+pub fn http_post_json(url: str, body: str, timeout_ms: u64) -> HttpResult needs { http.Client, std.sys.Clock } {
+    let to = http.ClientTimeout { total_ms: timeout_ms }
+    let req = http.ClientRequest.post(url).with_timeout(to).with_header("Content-Type", "application/json") ?? http.ClientRequest.post(url).with_timeout(to)
+    let req2 = req.with_text_body(body)
+    let resp = try {
+        http.execute_with_redirects(req2, http.RedirectConfig {})?
+    } catch {
+        e => return HttpResult { ok: false, status: 0, body: "", final_url: url.clone(), server: "", via: "", err: e.describe() }
+    }
+    HttpResult { ok: true, status: resp.status, body: std.text.from_utf8_lossy(resp.body), final_url: resp.url.clone(), server: resp.headers.get("Server") ?? "", via: resp.headers.get("Via") ?? "", err: "" }
+}
+
+/// Host part of an http(s) URL (no scheme, no port, no path).
+pub fn net_url_host(url: str) -> str {
+    let rest = u_after(url, "://")
+    let hostport = u_before(rest, "/")
+    // strip userinfo
+    let hp = u_after(hostport, "@")
+    if hp.starts_with("[") {
+        let end = u_find(hp, "]")
+        if end != U_MAX { return hp[1..end].clone() }
+    }
+    u_before(hp, ":")
+}
+
+/// Resolve a hostname to IP strings (empty on failure).
+pub fn net_resolve(host: str) -> Vec<str> needs { std.sys.Dns } {
+    try { std.sys.Dns.resolve(host)? } catch { _ => [] }
+}
+
+/// First IPv4 address of a hostname, or "" when none resolves.
+pub fn net_resolve_v4(host: str) -> str needs { std.sys.Dns } {
+    for ip in net_resolve(host) {
+        if u_is_ipv4(ip) { return ip.clone() }
+    }
+    ""
+}
+
+/// TCP connect test with timeout. True when the handshake completes.
+pub fn net_tcp_open(host: str, port: u16, timeout_ms: u64) -> bool needs { std.sys.Dns, std.sys.Net } {
+    let ips: Vec<str> = if u_is_ipv4(host) || host.contains(":") { [host.clone()].to_vec() } else { net_resolve(host) }
+    let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    for ip in ips {
+        if !u_is_ipv4(ip) && !ip.contains(":") { continue }
+        let addr = std.sys.SocketAddr.parse_ip(ip, port) ?? continue
+        try {
+            let fd = std.sys.Net.connect(addr, .Some(ts))?
+            std.sys.Net.close_quiet(move fd)
+            return true
+        } catch {
+            _ => continue
+        }
+    }
+    false
+}
+
+/// Open a TCP connection and return the socket (caller closes).
+pub fn net_tcp_fd(host: str, port: u16, timeout_ms: u64) -> Option<std.os.Fd> needs { std.sys.Dns, std.sys.Net } {
+    let ips: Vec<str> = if u_is_ipv4(host) || host.contains(":") { [host.clone()].to_vec() } else { net_resolve(host) }
+    let ts = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    for ip in ips {
+        if !u_is_ipv4(ip) && !ip.contains(":") { continue }
+        let addr = std.sys.SocketAddr.parse_ip(ip, port) ?? continue
+        try {
+            let fd = std.sys.Net.connect(addr, .Some(ts))?
+            return .Some(fd)
+        } catch {
+            _ => continue
+        }
+    }
+    .None
+}
+
+/// Write a whole string to a socket. True on success.
+pub fn net_tcp_send(fd: std.os.Fd, data: str) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, std.bytes.of_str(data))?; true } catch { _ => false }
+}
+
+/// Read available bytes from a socket until `\r\n\r\n` or a quiet period.
+pub fn net_tcp_read_headers(fd: std.os.Fd, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch { _ => 0 }
+        if n == 0 {
+            if std.sys.Clock.now() >= deadline { break }
+            std.time.sleep(std.time.millis(15))
+            continue
+        }
+        let s = std.text.from_utf8_lossy(buf.view_of())
+        if s.contains("\r\n\r\n") || buf.len() > 16384 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Send one UDP datagram to host:port and wait up to timeout_ms for a reply.
+pub fn net_udp_exchange(host: str, port: u16, payload: [u8], timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let ips: Vec<str> = if u_is_ipv4(host) { [host.clone()].to_vec() } else { net_resolve(host) }
+    let target: Option<std.sys.SocketAddr> = .None
+    for ip in ips {
+        if !u_is_ipv4(ip) { continue }
+        let parsed = try { std.sys.SocketAddr.parse_ip(ip, port)? } catch { _ => continue }
+        target = .Some(parsed)
+        break
+    }
+    let addr = target ?? return .None
+    let fd = try { std.sys.Net.socket(.V4, .Datagram)? } catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => return .None }
+    let sent = try { std.sys.Net.send_to(fd, addr, payload)? } catch { _ => return .None }
+    if sent == 0 { return .None }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got: Option<std.sys.DatagramInfo> = try { let d = std.sys.Net.recv_from(fd, mut buf, 4096)?; Option.Some(d) } catch { _ => Option.None }
+        if got is .Some(d) {
+            if d.len > 0 { return .Some(buf.view_of()[..d.len].to_vec()) }
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        std.time.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+/// Build a DNS query packet (A=1, AAAA=28, TXT=16).
+pub fn net_dns_packet(domain: str, qtype: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0x4e57)
+    out.push_u16_be(0x0100)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    for label in domain.split(".") {
+        if label.is_empty() { continue }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+    out.push_u16_be(qtype)
+    out.push_u16_be(1)
+    out.into_vec()
+}
+
+/// Read a (possibly compressed) DNS name; returns (name, next offset after the name field).
+fn dns_skip_name(data: [u8], start: u64) -> (str, u64) {
+    let name = ""
+    let pos = start
+    let jumped = false
+    let after: u64 = start
+    let hops: u64 = 0
+    loop {
+        if pos >= data.len() || hops > 20 { break }
+        let len = data[pos].to_u64()
+        if len == 0 {
+            if !jumped { after = pos + 1 }
+            break
+        }
+        if (len & 0xc0) == 0xc0 {
+            if pos + 1 >= data.len() { break }
+            let ptr = ((len & 0x3f) << 8) | data[pos + 1].to_u64()
+            if !jumped {
+                after = pos + 2
+                jumped = true
+            }
+            if ptr >= data.len() { break }
+            pos = ptr
+            hops += 1
+            continue
+        }
+        if pos + 1 + len > data.len() { break }
+        if !name.is_empty() { name.push(".") }
+        name.push(std.text.from_utf8_lossy(data[pos + 1..pos + 1 + len]))
+        pos = pos + 1 + len
+    }
+    (name, if after == 0 { start } else { after })
+}
+
+/// First A-record IP in a DNS response, or "" when there is no A answer.
+pub fn net_dns_first_a(data: [u8]) -> str {
+    if data.len() < 12 { return "" }
+    let ancount = (data[6].to_u64() << 8) | data[7].to_u64()
+    let (_, qend) = dns_skip_name(data, 12)
+    let pos = qend + 4
+    let i: u64 = 0
+    while i < ancount {
+        if pos >= data.len() { break }
+        let (_, next) = dns_skip_name(data, pos)
+        pos = next
+        if pos + 10 > data.len() { break }
+        let rtype = (data[pos].to_u64() << 8) | data[pos + 1].to_u64()
+        let rdlen = (data[pos + 8].to_u64() << 8) | data[pos + 9].to_u64()
+        let rdata = pos + 10
+        if rtype == 1 && rdlen == 4 && rdata + 4 <= data.len() {
+            return "${data[rdata]}.${data[rdata + 1]}.${data[rdata + 2]}.${data[rdata + 3]}"
+        }
+        pos = rdata + rdlen
+        i += 1
+    }
+    ""
+}
+
+/// RCODE of a DNS response (0 = NOERROR), or 99 for a short packet.
+pub fn net_dns_rcode(data: [u8]) -> u64 {
+    if data.len() < 12 { return 99 }
+    data[3].to_u64() & 0x0f
+}
+
+/// Ask a specific resolver for an A record. Returns the first IP, "" for
+/// NOERROR-without-answer, or "NX" style failure sentinel on errors.
+pub fn net_dns_ask(server: str, domain: str, timeout_ms: u64) -> Option<str> needs { std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    let pkt = net_dns_packet(domain, 1)
+    let resp = net_udp_exchange(server, 53, pkt, timeout_ms) ?? return .None
+    if net_dns_rcode(resp) != 0 { return .Some("") }
+    .Some(net_dns_first_a(resp))
+}
+
+/// ICMP echo reachability via the system ping (no raw sockets needed).
+pub fn net_ping(host: str, timeout_s: u64) -> bool needs { std.sys.Process } {
+    let out = run_cmd_timeout("ping", ["-c".clone(), "1".clone(), "-W".clone(), "1000".clone(), "-t".clone(), "${timeout_s}", host.clone()], timeout_s + 3)
+    if out.ok && (out.stdout.contains(" 1 packets received") || out.stdout.contains(" 1 received")) { return true }
+    false
+}
+
+/// ICMPv6 echo reachability.
+pub fn net_ping6(host: str) -> bool needs { std.sys.Process } {
+    let out = run_cmd_timeout("ping6", ["-c".clone(), "1".clone(), host.clone()], 4)
+    if out.ok && (out.stdout.contains(" 1 packets received") || out.stdout.contains(" 1 received")) { return true }
+    false
+}
+
+/// Minimal NTP client request (48 bytes, version 4, mode 3).
+pub fn net_ntp_packet() -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(48, 0u8)
+    p.items.set(0, 0x23)
+    p
+}
+
+test "dns query packet encodes labels" {
+    let p = net_dns_packet("example.com", 1)
+    assert p.len() == 12 + 1 + 7 + 1 + 3 + 1 + 4
+    assert p[12] == 7
+    assert p[13] == 'e'
+    assert p[p.len() - 4] == 0
+    assert p[p.len() - 3] == 1
+    assert p[p.len() - 2] == 0
+    assert p[p.len() - 1] == 1
+}
+
+test "dns response parser reads an A record" {
+    // header: id, flags 0x8180, qd=1, an=1; question example.com A IN; answer pointer to name, A, IN, TTL, len 4, 93.184.216.34
+    let p: Vec<u8> = [
+        0x4eu8, 0x57, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+    ].to_vec()
+    assert net_dns_rcode(p) == 0
+    assert net_dns_first_a(p) == "93.184.216.34"
+    assert net_dns_first_a([0u8, 1u8].to_vec()) == ""
+    assert net_dns_rcode([0u8].to_vec()) == 99
+}
+
+test "url host extraction" {
+    assert net_url_host("http://captive.apple.com/hotspot-detect.html") == "captive.apple.com"
+    assert net_url_host("https://user:pass@example.com:8443/path") == "example.com"
+    assert net_url_host("http://192.168.0.1/login") == "192.168.0.1"
+    assert net_url_host("https://[::1]:443/") == "::1"
+}
+
+test "ntp packet is 48 bytes with mode 3" {
+    let p = net_ntp_packet()
+    assert p.len() == 48
+    assert p[0] == 0x23
+}

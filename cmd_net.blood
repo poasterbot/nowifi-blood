@@ -1,0 +1,654 @@
+// Network-facing commands: status, diagnose, scan, score, forensics, recon,
+// crack, ui, watch, and the root `nowifi` session.
+namespace nowifi
+
+/// Resolve the interface: --interface flag, then saved config, then the Wi-Fi default.
+pub fn cmd_iface(p: Parsed, cfg: Config) -> str needs { std.sys.Process } {
+    let f = cli_alias(p.clone(), "interface", "i")
+    if !f.is_empty() { return f }
+    if !cfg.interface.is_empty() { return cfg.interface.clone() }
+    wifi_default_iface()
+}
+
+/// Copy --server-option flags into the config; true when anything changed.
+pub fn cmd_apply_flags(mut cfg: Config, p: Parsed) -> bool {
+    let changed = false
+    let pairs: Vec<(str, str)> = [
+        ("tunnel-server", "tunnel_server"), ("dns-domain", "dns_domain"), ("icmp-server", "icmp_server"),
+        ("cf-workers", "cf_workers_url"), ("quic-server", "quic_server"), ("ntp-server", "ntp_server"),
+        ("vpn-server", "vpn_server"), ("http3-server", "http3_server"), ("doq-server", "doq_server"),
+        ("ws-server", "ws_server"), ("masque-server", "masque_server"), ("wt-server", "wt_server"),
+        ("h2-proxy", "h2_proxy"), ("sse-server", "sse_server"), ("grpc-server", "grpc_server"),
+        ("connectip-server", "connectip_server"), ("ech-server", "ech_server"), ("ech-config-list", "ech_config_list"),
+        ("tunnel-token", "tunnel_token"), ("tunnel-cert-pin", "tunnel_cert_pin"), ("ssh-server", "ssh_server"),
+        ("upstream-proxy", "upstream_proxy"),
+    ]
+    for pr in pairs {
+        let v = cli_str(p.clone(), pr.0.clone())
+        if !v.is_empty() {
+            let _ = cfg_set(mut cfg, pr.1.clone(), v)
+            changed = true
+        }
+    }
+    if cli_bool(p.clone(), "allow-disruption") || cli_bool(p.clone(), "allow-affects-others") {
+        let _ = cfg_set(mut cfg, "allow_disruption", "true")
+        changed = true
+    }
+    if cli_bool(p.clone(), "accept-terms") { let _ = cfg_set(mut cfg, "auto_accept_terms", "true"); changed = true }
+    if cli_bool(p.clone(), "auto-register") { let _ = cfg_set(mut cfg, "auto_register", "true"); changed = true }
+    if cli_bool(p.clone(), "fast") { let _ = cfg_set(mut cfg, "stealth", "false"); changed = true }
+    if cli_bool(p.clone(), "stealth") { let _ = cfg_set(mut cfg, "stealth", "true"); changed = true }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+pub fn cmd_status(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Env } {
+    let iface = cmd_iface(p, cfg)
+    let w = wifi_info(iface.clone())
+    if w.valid && !w.ssid.is_empty() {
+        outln("  Network: ${wifi_describe(w, iface.clone())}")
+    }
+    let pi = det_detect(iface)
+    let online = probe_has_internet()
+    let st = det_connection_status(pi, online)
+    outln("  Status: ${st.summary}")
+    if st.state != "online" {
+        outln("  Next:   ${st.next_step}")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// diagnose
+// ---------------------------------------------------------------------------
+
+fn st_str(o: bool) -> str {
+    if o { "OPEN" } else { "CLOSED" }
+}
+
+fn cmd_diag_text(iface: str, w: WifiInfo, pi: PortalInfo, online: bool, pr: ProbeResults, d: DiagReport) -> str {
+    let t = ""
+    t.push("\nnowifi v${VERSION} (blood) — Diagnosis Mode (read-only)\n\n")
+    t.push("  Network: ${wifi_describe(w, iface.clone())}\n")
+    t.push("  Checking the connection...\n")
+    t.push("  Probing protocols...\n\n")
+    t.push("Status: ${d.diagnosis.summary}\n")
+    t.push("Next:   ${d.diagnosis.next_step}\n\n")
+    let ssid_shown = if pi.ssid.is_empty() { "N/A" } else { pi.ssid.clone() }
+    let gw_shown = if pi.gateway.is_empty() { "N/A" } else { pi.gateway.clone() }
+    let vendor_shown = if pi.vendor.is_empty() { "Unknown" } else { pi.vendor.clone() }
+    let methods = ""
+    for m in pi.auth_methods {
+        if !methods.is_empty() { methods.push(", ") }
+        methods.push(m.clone())
+    }
+    let methods_shown = if methods.is_empty() { "N/A" } else { methods }
+    let url_shown = if pi.portal_url.is_empty() { "N/A" } else { pi.portal_url.clone() }
+    let audit = [
+        "SSID: ${ssid_shown}".clone(),
+        "Gateway: ${gw_shown}".clone(),
+        "Captive Portal: ${if pi.is_captive { "YES" } else { "NO" }}".clone(),
+        "Portal Type: ${pi.portal_type}".clone(),
+        "Vendor: ${vendor_shown}".clone(),
+        "Auth Methods: ${methods_shown}".clone(),
+        "Portal URL: ${url_shown}".clone(),
+    ]
+    // box
+    let bw = 46u64
+    for l in audit { if l.len() + 2 > bw { bw = l.len() + 2 } }
+    let border = "+"
+    for _ in 0..(bw + 2) { border.push("-") }
+    border.push("+")
+    t.push("${border}\n")
+    t.push("| ${u_pad_right("nowifi -- WiFi Security Audit", bw)} |\n")
+    t.push("${border}\n")
+    for l in audit { t.push("| ${u_pad_right(l, bw)} |\n") }
+    t.push("${border}\n\n")
+    t.push("Leak Enumeration\n")
+    let rows: Vec<Vec<str>> = []
+    rows.push(["DNS (UDP/53)".clone(), st_str(pr.dns.open).clone(), pr.dns.details.clone()].to_vec())
+    rows.push(["ICMP (ping)".clone(), st_str(pr.icmp.open).clone(), pr.icmp.details.clone()].to_vec())
+    rows.push(["IPv6".clone(), st_str(pr.ipv6.open).clone(), pr.ipv6.details.clone()].to_vec())
+    rows.push(["HTTPS (Cloudflare)".clone(), st_str(pr.cloudflare.open).clone(), pr.cloudflare.details.clone()].to_vec())
+    rows.push(["QUIC (UDP/443)".clone(), st_str(pr.quic.open).clone(), pr.quic.details.clone()].to_vec())
+    rows.push(["NTP (UDP/123)".clone(), st_str(pr.ntp.open).clone(), pr.ntp.details.clone()].to_vec())
+    rows.push(["DoH (HTTPS)".clone(), st_str(pr.doh.open).clone(), pr.doh.details.clone()].to_vec())
+    for wl in pr.whitelists {
+        rows.push(["  ${wl.domain}".clone(), st_str(wl.open).clone(), wl.details.clone()].to_vec())
+    }
+    let openp: Vec<str> = []
+    for p in pr.open_ports {
+        if p.open { openp.push("${p.port}/${p.service}".clone()) }
+    }
+    let opl = ""
+    for x in openp {
+        if !opl.is_empty() { opl.push(", ") }
+        opl.push(x)
+    }
+    rows.push(["Open Ports".clone(), "${openp.len()}".clone(), if opl.is_empty() { "none".clone() } else { opl }.clone()].to_vec())
+    // simple table with truncated details column
+    let widths = [26u64, 8u64, 100u64]
+    let sep = "+"
+    for wdt in widths { for _ in 0..(wdt + 2) { sep.push("-") }; sep.push("+") }
+    sep.push("\n")
+    t.push(sep.clone())
+    t.push("| ${u_pad_right("Protocol", widths[0])} | ${u_pad_right("Status", widths[1])} | ${u_pad_right("Details", widths[2])} |\n")
+    t.push(sep.clone())
+    for r in rows {
+        t.push("| ${u_pad_right(r[0].clone(), widths[0])} | ${u_pad_right(r[1].clone(), widths[1])} | ${u_pad_right(u_truncate(r[2].clone(), widths[2]), widths[2])} |\n")
+    }
+    t.push(sep.clone())
+    t.push("\n")
+    t.push("+----------------------------------------------------------------+\n")
+    t.push("| Read-only Findings                                             |\n")
+    t.push("+----------------------------------------------------------------+\n")
+    if online {
+        t.push("| No findings are listed because internet traffic already works. |\n")
+        t.push("| No techniques were attempted.                                  |\n")
+    } else if d.diagnosis.findings.len() == 0 {
+        t.push("| No feasible techniques were identified from the probe results.  |\n")
+    } else {
+        for f in d.diagnosis.findings {
+            t.push("| - ${u_truncate(f, 60)}\n")
+        }
+    }
+    t.push("+----------------------------------------------------------------+\n")
+    t
+}
+
+fn cmd_diag_md(iface: str, w: WifiInfo, pi: PortalInfo, online: bool, pr: ProbeResults, d: DiagReport) -> str {
+    let t = "# nowifi diagnosis — ${iface}\n\n"
+    t.push("- **Network:** ${wifi_describe(w, iface)}\n")
+    t.push("- **Status:** ${d.diagnosis.state} — ${d.diagnosis.summary}\n")
+    t.push("- **Next:** ${d.diagnosis.next_step}\n")
+    t.push("- **Captive portal:** ${if pi.is_captive { "yes" } else { "no" }} (${pi.portal_type})\n")
+    t.push("- **Vendor:** ${if pi.vendor.is_empty() { "unknown" } else { pi.vendor }}\n")
+    t.push("- **Portal URL:** ${pi.portal_url}\n\n")
+    t.push("## Leak enumeration\n\n| Protocol | Status | Details |\n|---|---|---|\n")
+    t.push("| DNS (UDP/53) | ${st_str(pr.dns.open)} | ${pr.dns.details} |\n")
+    t.push("| ICMP (ping) | ${st_str(pr.icmp.open)} | ${pr.icmp.details} |\n")
+    t.push("| IPv6 | ${st_str(pr.ipv6.open)} | ${pr.ipv6.details} |\n")
+    t.push("| HTTPS (Cloudflare) | ${st_str(pr.cloudflare.open)} | ${pr.cloudflare.details} |\n")
+    t.push("| QUIC (UDP/443) | ${st_str(pr.quic.open)} | ${pr.quic.details} |\n")
+    t.push("| NTP (UDP/123) | ${st_str(pr.ntp.open)} | ${pr.ntp.details} |\n")
+    t.push("| DoH (HTTPS) | ${st_str(pr.doh.open)} | ${pr.doh.details} |\n")
+    for wl in pr.whitelists {
+        t.push("| ${wl.domain} | ${st_str(wl.open)} | ${wl.details} |\n")
+    }
+    t.push("\n## Findings\n\n")
+    if online {
+        t.push("Internet traffic already works; no techniques were attempted.\n")
+    } else {
+        for f in d.diagnosis.findings {
+            t.push("- ${f}\n")
+        }
+    }
+    t
+}
+
+pub fn cmd_diagnose(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let iface = cmd_iface(p.clone(), cfg)
+    let fast = cli_bool(p.clone(), "fast")
+    let fmt = cli_alias(p.clone(), "format", "f")
+    let json = cli_bool(p.clone(), "json") || fmt == "json"
+    let output = cli_alias(p.clone(), "output", "o")
+    let w = wifi_info(iface.clone())
+    let pi = det_detect(iface.clone())
+    let online = probe_has_internet()
+    let probes = probe_all(iface.clone(), fast)
+    let d = diag_build(pi.clone(), probes.clone(), online, .None)
+    let text = if json {
+        std.json.format_pretty(std.json.encode(d.clone())) ?? std.json.encode(d.clone())
+    } else if fmt == "markdown" {
+        cmd_diag_md(iface.clone(), w.clone(), pi.clone(), online, probes.clone(), d.clone())
+    } else {
+        cmd_diag_text(iface.clone(), w.clone(), pi.clone(), online, probes.clone(), d.clone())
+    }
+    if output.is_empty() {
+        out(text)
+    } else {
+        let ok = try { std.sys.Fs.write_atomic(output.clone(), std.bytes.of_str(text))?; true } catch { _ => false }
+        if ok { outln("Report written to ${output}") } else { errln("Could not write ${output}"); return 1 }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// scan / score
+// ---------------------------------------------------------------------------
+
+pub fn cmd_scan(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let nets = wifi_scan()
+    if cli_bool(p.clone(), "json") {
+        let outv: Vec<UiScanNet> = []
+        for n in nets {
+            outv.push(UiScanNet { ssid: n.ssid.clone(), bssid: n.bssid.clone(), channel: n.channel, signal_dbm: n.signal, security: n.security.clone(), wps: n.wps, clients: n.clients, portal_likely: n.portal_likely })
+        }
+        outln(std.json.encode(outv))
+        return 0
+    }
+    if nets.len() == 0 {
+        outln("No nearby networks found (is Wi-Fi on and Location Services allowed for this terminal?).")
+        return 0
+    }
+    let rows: Vec<Vec<str>> = []
+    for n in nets {
+        rows.push(["${n.signal} dBm".clone(), "${n.channel}".clone(), n.security.clone(), n.ssid.clone(), if n.portal_likely { "likely" } else { "" }.clone()].to_vec())
+    }
+    out_table(["Signal".clone(), "Channel".clone(), "Security".clone(), "SSID".clone(), "Portal".clone()].to_vec(), rows)
+    0
+}
+
+pub fn cmd_score(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let iface = cmd_iface(p.clone(), cfg)
+    let fmt = cli_alias(p.clone(), "format", "f")
+    let json = cli_bool(p.clone(), "json") || fmt == "json"
+    let output = cli_alias(p.clone(), "output", "o")
+    let env = score_all(iface.clone())
+    if json {
+        let text = std.json.format_pretty(std.json.encode(env)) ?? std.json.encode(env)
+        if output.is_empty() {
+            out("Scanning nearby networks...\n")
+            outln(text)
+        } else {
+            let _ = try { std.sys.Fs.write_atomic(output.clone(), std.bytes.of_str(text))?; true } catch { _ => false }
+            outln("Report written to ${output}")
+        }
+        return 0
+    }
+    let t = ""
+    if output.is_empty() {
+        t.push("Scanning nearby networks...\n\n")
+    }
+    t.push("nowifi v${VERSION} — WiFi Security Score (${iface})\n\n")
+    if env.report.Networks.len() == 0 {
+        t.push("  No nearby networks found.\n")
+    }
+    for n in env.report.Networks {
+        t.push("  [${n.Grade}] ${u_pad_left("${n.Score}", 3)}  ${n.SSID}  (${n.Security}, ${n.Signal} dBm, ch ${n.Channel})\n")
+        for f in n.Findings {
+            t.push("        ${f.Severity}: ${f.Title} — ${f.Description}\n")
+        }
+        t.push("\n")
+    }
+    let s = env.report.Summary
+    t.push("Summary: ${s.TotalNetworks} networks — A:${s.GradeA} B:${s.GradeB} C:${s.GradeC} D:${s.GradeD} F:${s.GradeF}\n")
+    t.push("Findings: ${s.CriticalFindings} critical, ${s.HighFindings} high, ${s.MediumFindings} medium\n")
+    if !s.WorstNetwork.is_empty() { t.push("Worst: ${s.WorstNetwork}   Best: ${s.BestNetwork}\n") }
+    if output.is_empty() {
+        out(t)
+    } else {
+        let ok = try { std.sys.Fs.write_atomic(output.clone(), std.bytes.of_str(t))?; true } catch { _ => false }
+        if ok { outln("Report written to ${output}") } else { errln("Could not write ${output}"); return 1 }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// forensics / recon
+// ---------------------------------------------------------------------------
+
+pub fn cmd_forensics(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let iface = cmd_iface(p.clone(), cfg)
+    let json = cli_bool(p.clone(), "json")
+    let fmt = cli_alias(p.clone(), "format", "f")
+    let use_fmt = if fmt.is_empty() { "both".clone() } else { fmt.clone() }
+    let dir = cli_alias(p.clone(), "output", "o")
+    let out_dir = if dir.is_empty() { ".".clone() } else { dir.clone() }
+    let rep = fx_collect(iface)
+    let js = std.json.format_pretty(std.json.encode(rep.clone())) ?? std.json.encode(rep.clone())
+    let txt = fx_text(rep.clone())
+    // Baseline diff (--baseline-file PRIOR): lines present in only one capture.
+    let bfile = cli_str(p.clone(), "baseline-file")
+    if !bfile.is_empty() {
+        let prior = try { std.sys.Fs.read_text(bfile.clone())? } catch { _ => "" }
+        if !prior.is_empty() {
+            let (only_old, only_new) = fx_diff(prior, txt.clone())
+            txt.push("\n===== BASELINE DIFF =====\n")
+            for l in only_old { txt.push("  - ${l}\n") }
+            for l in only_new { txt.push("  + ${l}\n") }
+        }
+    }
+    if json {
+        outln(js)
+        return 0
+    }
+    let okdir = try { std.sys.Fs.make_dir_all(out_dir.clone())?; true } catch { _ => false }
+    let _ = okdir
+    let written = ""
+    if use_fmt == "both" || use_fmt == "txt" {
+        let path = std.path.join(out_dir.clone(), "holes-${rep.ts}.txt")
+        let _ = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(txt.clone()))?; true } catch { _ => false }
+        written = path
+    }
+    if use_fmt == "both" || use_fmt == "json" {
+        let path = std.path.join(out_dir.clone(), "holes-${rep.ts}.json")
+        let _ = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(js.clone()))?; true } catch { _ => false }
+        if written.is_empty() { written = path }
+    }
+    if cli_bool(p.clone(), "baseline") {
+        let path = std.path.join(out_dir.clone(), "baseline-${rep.ts}.txt")
+        let _ = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(txt.clone()))?; true } catch { _ => false }
+        outln("Baseline saved: ${path}")
+    }
+    if written.is_empty() {
+        out(txt)
+    } else {
+        outln("Forensic package written: ${written}")
+        let holes_txt = ""
+        for h in rep.holes { holes_txt.push("  [${h.severity}] ${h.technique}: ${h.detail}\n") }
+        out(holes_txt)
+    }
+    0
+}
+
+pub fn cmd_recon(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let iface = cmd_iface(p.clone(), cfg)
+    let r = recon_collect(iface)
+    let js = std.json.format_pretty(std.json.encode(r.clone())) ?? std.json.encode(r.clone())
+    let output = cli_alias(p.clone(), "output", "o")
+    if !output.is_empty() {
+        let ok = try { std.sys.Fs.write_atomic(output.clone(), std.bytes.of_str(js))?; true } catch { _ => false }
+        if ok { outln("Recon report written to ${output}") } else { errln("Could not write ${output}"); return 1 }
+        return 0
+    }
+    if cli_bool(p.clone(), "json") {
+        outln(js)
+    } else {
+        outln("Recon: interface ${r.network.interface}, ip ${r.network.local_ip}, gateway ${r.gateway.ip}")
+        outln("  DNS search domain: ${r.dns.search_domain}")
+        outln("  Provider: ${r.provider.provider} (${r.provider.reason})")
+        outln("  Whitelists: whatsapp=${r.whitelists.whatsapp} cloudflare_dns=${r.whitelists.cloudflare_dns} arxiv=${r.whitelists.arxiv}")
+        outln("  (use --json for the full report)")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// crack
+// ---------------------------------------------------------------------------
+
+fn crack_find_capture(target: str) -> Option<Capture> needs { std.sys.Env, std.sys.Fs } {
+    if crack_load_resume() is .Some(c) { return .Some(c) }
+    let dir = crack_capture_dir()
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => return .None }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let p = std.path.join(dir.clone(), e.name.clone())
+        let text = try { std.sys.Fs.read_text(p)? } catch { _ => continue }
+        let c = std.json.decode<Capture>(text) ?? continue
+        if target.is_empty() || c.ssid == target { return .Some(c) }
+    }
+    .None
+}
+
+pub fn cmd_crack(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Dns, http.Client } {
+    let iface = cmd_iface(p.clone(), cfg.clone())
+    if cli_bool(p.clone(), "scan-only") {
+        return cmd_scan(cli_parse(["scan", "--json"], "".clone()), )
+    }
+    let target = cli_alias(p.clone(), "target", "t")
+    let cap_opt = crack_find_capture(target.clone())
+    if cap_opt is .None {
+        outln("No saved capture found for an offline audit.")
+        outln("")
+        outln("How `nowifi crack --resume` works in this Blood build:")
+        outln("  Save a PMKID capture as ~/.nowifi/captures/resume.json (or ~/.nowifi/captures/<name>.json):")
+        outln("    {\"ssid\":\"Cafe\",\"bssid\":\"aa:bb:cc:dd:ee:ff\",\"client\":\"11:22:33:44:55:66\",")
+        outln("     \"pmkid\":\"<32 hex chars>\",\"eapol\":\"<optional hex>\",\"source\":\"capture tool\"}")
+        outln("  Then run: nowifi crack --resume [-w wordlist.txt] [-y]")
+        outln("")
+        outln("Nearby networks:")
+        let nets = wifi_scan()
+        if nets.len() == 0 { outln("  (none found)") }
+        for n in nets {
+            outln("  ${u_pad_right("${n.signal} dBm", 10)} ${u_pad_right("${n.channel}", 4)} ${u_pad_right(n.security, 16)} ${n.ssid}")
+        }
+        return 0
+    }
+    let cap = match cap_opt {
+        .Some(c) => c.clone(),
+        .None => Capture {},
+    }
+    if !target.is_empty() && cap.ssid != target {
+        outln("Capture is for '${cap.ssid}', not '${target}'.")
+        return 1
+    }
+    if !cli_alias_bool(p.clone(), "yes", "y") {
+        out("You confirm you are authorized to test '${cap.ssid}'? [y/N]: ")
+        let a = std.text.ascii_lower_str(io_read_line())
+        if !(a == "y" || a == "yes") {
+            outln("Cancelled.")
+            return 0
+        }
+    }
+    if cli_bool(p.clone(), "allow-active") {
+        outln("Note: active capture (deauth/WPS) needs monitor mode; this audit is offline from the saved capture.")
+    }
+    outln("Auditing '${cap.ssid}' (BSSID ${cap.bssid}) offline...")
+    let wl = cli_alias(p.clone(), "wordlist", "w")
+    let use_wl = if wl.is_empty() { cfg.wordlist.clone() } else { wl.clone() }
+    let cands = crack_candidates(use_wl)
+    let n = cands.len()
+    outln("Trying ${n} candidates (wordlist + embedded common passwords)...")
+    let started = std.sys.Clock.now()
+    let found = crack_pmkid_attack(cap.clone(), cands)
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    if found is .Some(pw) {
+        let pass = "${pw}"
+        outln("")
+        outln("  RECOVERED PASSPHRASE: ${pass}")
+        outln("  (${n} candidates in ${elapsed} ms)")
+        if !cli_bool(p.clone(), "no-connect") {
+            outln("  Join with: networksetup -setairportnetwork ${iface} \"${cap.ssid}\" \"${pass}\"")
+        }
+        0
+    } else {
+        outln("")
+        outln("  Passphrase not found in ${n} candidates (${elapsed} ms).")
+        outln("  Try a larger wordlist with -w FILE.")
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ui
+// ---------------------------------------------------------------------------
+
+pub fn cmd_ui(p: Parsed) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, http.Client } {
+    let port = u_u64_or(cli_str(p.clone(), "port"), 8787)
+    if port == 0 || port > 65535 {
+        errln("nowifi ui: invalid port")
+        return 1
+    }
+    ui_serve(port.to_u16())
+}
+
+// ---------------------------------------------------------------------------
+// watch
+// ---------------------------------------------------------------------------
+
+pub fn cmd_watch(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let iface = cmd_iface(p.clone(), cfg.clone())
+    let interval = u_u64_or(cli_alias(p.clone(), "interval", "i"), 30)
+    let wait_s = if interval == 0 { 1 } else { interval }
+    outln("nowifi watch: maintaining access on ${iface} (checking every ${wait_s}s; Ctrl+C to stop)")
+    loop {
+        if probe_has_internet() {
+            outln("[${u_now_rfc3339()}] online")
+        } else {
+            outln("[${u_now_rfc3339()}] session expired — reconnecting")
+            let pi = det_detect(iface.clone())
+            let probes = probe_all(iface.clone(), true)
+            let bc = bypass_cfg(iface.clone())
+            bc.gateway = pi.gateway.clone()
+            bc.portal_url = pi.portal_url.clone()
+            bc.portal_vendor = pi.vendor.clone()
+            bc.capport_url = wifi_capport_url(iface.clone())
+            bc.dhcp_routes = wifi_dhcp_routes(iface.clone())
+            bc.secondary_ifaces = wifi_secondary_ifaces(iface.clone())
+            bc.allow_disruption = cfg.allow_disruption || cfg.allow_affects_others
+            bc.approve_all = true
+            bc.interactive = false
+            bc.fast = true
+            bc.upstream_proxy = cfg.upstream_proxy.clone()
+            bc.tunnel_server = cfg.tunnel_server.clone()
+            let j = guard_begin(iface.clone())
+            let results = bypass_run_all(probes, mut bc, mut j)
+            let ok = false
+            for r in results {
+                if r.success && !r.finding { ok = true; outln("  connected via ${r.name}: ${r.details}") }
+            }
+            if !ok { outln("  no technique succeeded this round") }
+        }
+        std.time.sleep(std.time.millis((wait_s * 1000).to_i64()))
+        if interval > 1_000_000 { break }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// root session: `nowifi`
+// ---------------------------------------------------------------------------
+
+pub fn cmd_audit(p: Parsed, cfg: Config) -> u8 needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let iface = cmd_iface(p.clone(), cfg.clone())
+    let quiet = cli_bool(p.clone(), "quiet")
+    let fast = cli_bool(p.clone(), "fast") || !cfg.stealth
+    let auto = !cli_bool(p.clone(), "auto=false")
+    let started = std.sys.Clock.now()
+    if !quiet {
+        outln("")
+        outln("  No WiFi? Now WiFi.")
+    }
+    let w = wifi_info(iface.clone())
+    if !quiet {
+        outln("  Network: ${wifi_describe(w.clone(), iface.clone())}")
+        outln("  Checking the connection...")
+    }
+    let pi = det_detect(iface.clone())
+    let online = probe_has_internet()
+    let st = det_connection_status(pi.clone(), online)
+    if !quiet {
+        outln("  Status: ${st.summary}")
+        if st.state != "online" { outln("  Next:   ${st.next_step}") }
+    }
+    if st.state == "online" {
+        if !quiet { outln("  No changes were made. For a read-only assessment, run `nowifi diagnose`.") }
+        return 0
+    }
+    if st.state == "offline" {
+        errln("")
+        errln("  Failed: there is no network connection to work with.")
+        errln("  Next step: Join a Wi-Fi network, or choose another interface with --interface.")
+        errln("  Run `nowifi doctor` to check your setup.")
+        return 1
+    }
+    if !wifi_is_root() && !quiet {
+        outln("")
+        outln("  nowifi needs administrator rights to change network settings.")
+        outln("  Rerun the same command with sudo, for example: sudo nowifi")
+    }
+    // A pending journal from an earlier crash must be restored first.
+    if guard_pending() {
+        if guard_load() is .Some(old) {
+            if old.original_mac.is_empty() && old.routes.len() == 0 && !old.proxy && !old.http_proxy {
+                let _ = guard_clear()
+            } else {
+                errln("")
+                errln("  Failed: a previous nowifi session left network changes behind; run `sudo nowifi reset` first.")
+                return 1
+            }
+        }
+    }
+    if !auto && !quiet {
+        out("  Run the bypass session now? [y/N]: ")
+        let a = std.text.ascii_lower_str(io_read_line())
+        if !(a == "y" || a == "yes") {
+            outln("  Cancelled. No changes were made.")
+            return 0
+        }
+    }
+    let probes = probe_all(iface.clone(), fast)
+    let bc = bypass_cfg(iface.clone())
+    bc.gateway = pi.gateway.clone()
+    bc.portal_url = pi.portal_url.clone()
+    bc.portal_vendor = pi.vendor.clone()
+    bc.capport_url = wifi_capport_url(iface.clone())
+    bc.dhcp_routes = wifi_dhcp_routes(iface.clone())
+    bc.secondary_ifaces = wifi_secondary_ifaces(iface.clone())
+    bc.allow_disruption = cfg.allow_disruption || cfg.allow_affects_others
+    bc.approve_all = cli_bool(p.clone(), "approve-all")
+    bc.interactive = !quiet && !bc.approve_all
+    bc.fast = fast
+    bc.tunnel_server = cfg.tunnel_server.clone()
+    bc.dns_domain = cfg.dns_domain.clone()
+    bc.icmp_server = cfg.icmp_server.clone()
+    bc.quic_server = cfg.quic_server.clone()
+    bc.ntp_server = cfg.ntp_server.clone()
+    bc.vpn_server = cfg.vpn_server.clone()
+    bc.cf_workers_url = cfg.cf_workers_url.clone()
+    bc.http3_server = cfg.http3_server.clone()
+    bc.doq_server = cfg.doq_server.clone()
+    bc.ws_server = cfg.ws_server.clone()
+    bc.masque_server = cfg.masque_server.clone()
+    bc.wt_server = cfg.wt_server.clone()
+    bc.h2_proxy = cfg.h2_proxy.clone()
+    bc.sse_server = cfg.sse_server.clone()
+    bc.grpc_server = cfg.grpc_server.clone()
+    bc.connectip_server = cfg.connectip_server.clone()
+    bc.ech_server = cfg.ech_server.clone()
+    bc.ech_config_list = cfg.ech_config_list.clone()
+    bc.ssh_server = cfg.ssh_server.clone()
+    bc.upstream_proxy = cfg.upstream_proxy.clone()
+    let j = guard_begin(iface.clone())
+    let results = bypass_run_all(probes, mut bc, mut j)
+    let ok = false
+    let win = ""
+    let changed = false
+    let jb: Vec<JsonBypass> = []
+    let sr: Vec<SessionResult> = []
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    for r in results {
+        let mark = if r.success && !r.finding { "OK " } else if r.finding { "FND" } else { "-- " }
+        if !quiet {
+            outln("  ${mark} ${u_pad_right(r.name.clone(), 26)} ${r.details}")
+        }
+        jb.push(JsonBypass { id: r.id.clone(), name: r.name.clone(), success: r.success, finding: r.finding, details: r.details.clone() })
+        sr.push(SessionResult { id: r.id.clone(), name: r.name.clone(), success: r.success, finding: r.finding, details: r.details.clone() })
+        if r.success && !r.finding { ok = true; win = r.id.clone() }
+        if r.success { tel_submit(r.id.clone(), true, pi.vendor.clone(), elapsed) }
+    }
+    if guard_load() is .Some(jj) {
+        if !jj.original_mac.is_empty() || jj.proxy || jj.http_proxy || jj.routes.len() > 0 { changed = true }
+    }
+    let sess = sess_new("s${std.sys.Clock.now()}", wifi_network_name(w.clone()), pi.gateway.clone(), pi.vendor.clone(), pi.portal_type.clone(), win.clone(), ok, elapsed, sr)
+    let _ = sess_append(sess)
+    if ok {
+        if !quiet {
+            outln("")
+            outln("  Connected via ${win}. Internet works.")
+            if changed {
+                outln("  Press Enter (or Ctrl+C) to stop and restore network settings.")
+                let _ = io_read_line()
+            }
+        }
+        if changed {
+            let _ = guard_restore_file()
+            if !quiet { outln("  Restored original network settings.") }
+        }
+        if !quiet { outln("  Session saved to history (nowifi history).") }
+        0
+    } else {
+        if changed { let _ = guard_restore_file() }
+        if !quiet {
+            outln("")
+            outln("  No technique established internet access.")
+            outln("  Run `nowifi diagnose` for details, or `nowifi forensics` to capture a package.")
+        }
+        1
+    }
+}
